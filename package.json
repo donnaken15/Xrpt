@@ -1,0 +1,13 @@
+{
+  "name": "xrpt",
+  "module": "main.js",
+  "dependencies": {
+    "dom-parser": "^1.1.5",
+    "lzma-native": "^8.0.6",
+    "mime": "^4.0.3"
+  },
+  "scripts": {
+    "start": "bun --smol main.js"
+  },
+  "type": "commonjs"
+}
