@@ -4,11 +4,11 @@ import {compress, decompress} from 'lzma-native';
 import {extname, basename, dirname} from 'path';
 import {deserialize, serialize} from 'bun:jsc';
 import {sleep, sleepSync} from 'bun';
-import {parseFromString} from 'dom-parser';
-import inspect from 'util';
+import {inspect} from 'util';
 import mime from 'mime/lite';
+import rl from 'readline-sync';
+import {parseFromString} from 'dom-parser';
 import {'stringify' as q} from 'querystring';
-const readline = require('readline');
 'use strict';
 
 const [log, error] = [console.log, console.error];
@@ -16,44 +16,47 @@ const [log, error] = [console.log, console.error];
 //writeFileSync("test.xz", await compress(Buffer(64), {check:lzma.CHECK_SHA256, preset:9, synchronous:true, dict_size: 1024*1024*128, blockSize:1024*1024*64}));
 
 import {$} from 'bun';
-console.log((await $`clear`.text())); // default clear func from --watch/--hot doesn't scroll back to the top
+log((await $`clear`.text())); // default clear func from --watch/--hot doesn't scroll back to the top
 
 const assert = (o,m="Object not valid.") => {
 	if (typeof o === 'undefined' || o === undefined || o === null || o === false)
 		throw m;
 };
 
+
+const user_filter = /^\s*@?([A-Z0-9_]+)\s*$/i;
+const use_param = process.argv.length > 2;
 var user_target = null;
-if (process.argv.length > 2)
-	user_target = process.argv[2];
-else
-{
-	if (global.inp)
-		global.inp.close();
-	global.inp = readline.createInterface(process.stdin, process.stdout);
-	const inp = global.inp;
-	inp.setPrompt("Enter username: ");
-	inp.prompt();
-	inp.on('line', (u) => {
-		user_target = u;
-		inp.close();
-	});
-}
+do {
+	user_target = (use_param ? process.argv[2] : rl.question("Enter username: ")).trim();
+	if (user_target === 'i' || user_target === '' || !user_filter.test(user_target))
+	{
+		error("Invalid username, retry.");
+		if (use_param)
+			process.exit(1);
+	}
+	else
+		break;
+} while (true);
+// you may be old but are you this old https://web.archive.org/web/*/https://twitter.com/%23!*
+log("Processing "+user_target);
+if (user_target.startsWith('@'))
+	user_target = user_target.substr(1);
 const datefmt = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/;
-const status_filter = /^https?:\/{2}\/*(www\.)?twitter\.+com\/+[A-Z][A-Z0-9_]+\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i;
+const status_filter = /^https?:\/{2}\/*(www\.)?twitter\.+com\/+[A-Z0-9_]+\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i;
 // (\/+(likes|retweets(\/+with_comments)?))?
 const props = {
 	fields: ["original","mimetype","statuscode","timestamp","endtimestamp","groupcount","uniqcount"],
 	types: [,,'int','date','date','int','int']
-}
+};
 const host = "https://web.archive.org/";
 const ns = host+"web/";
 // also scrape main page
 var overload = 100000;
-do
-{
+do {
 	// read indivdual pages of wildcard search if even necessary
 	var entrylist = null;
+	// TODO: do-while narrow down first digits to paginate status list that exceeds overload
 	try {
 		var req = await fetch(ns+"timemap/json"+"?"+q({
 			url: "https://twitter.com/"+user_target+"/status/",
@@ -103,13 +106,13 @@ do
 			obj[field] = value;
 		}
 		return obj;
-	}).filter(e => e !== null && status_filter.exec(e.original) !== null);
+	}).filter(e => e !== null && status_filter.test(e.original));
 	
 	for (var i = 0; i < entrylist.length; i++)
 	{
 		var cc = entrylist[i].uniqcount;
-		
-		var req = (await fetch(ns+"0if_/"+entrylist[i].original, {verbose: true}));
+		var cap = ns+"0if_/"+entrylist[i].original;
+		var req = (await fetch(cap));
 		var ct =
 			req.headers.get("x-archive-orig-last-modified") ??
 			req.headers.get("x-archive-orig-date") ??
@@ -118,36 +121,48 @@ do
 		var id = BigInt(status_filter.exec(entrylist[i].original).groups.status);
 		var status = null;
 		
-		log(id.toString(36) + ' ' + type);
+		//log(id.toString(36) + ' ' + type);
 		switch (type)
 		{
+			case 'htm': // who uses this (idiots)
 			case 'html':
 				//log(status);
+				log(entrylist[i].original);
 				//log(parseFromString(await req.text()));
 				break;
 			case 'json':
 				var res = await req.json();
+				var op = null;
 				// skip if not actually by this user because
-				// somehow it redirects to others' tweets
-				// and id doesn't match
+				// somehow it redirects to others' tweets,
+				// and if id doesn't match
+				var extradata = null;
 				if (res.hasOwnProperty('data')) // wtf is this https://web.archive.org/web/20221210111551/https://twitter.com/ptr__WESLEY/status/1601536165697310720
 				{
 					res = res.data;
+					op = res.author_id ?? null;
 					res.id_str = res.id ?? null;
 					res.in_reply_to_status_id_str = null;
 					var rr = 'referenced_tweets';
 					if (res.hasOwnProperty(rr))
 					{
+						// get tweets that match the current user id
 						for (var k = 0; k < res[rr].length; k++)
 							if (res[rr][k].type === 'replied_to')
+							{
 								res.in_reply_to_status_id_str = res[rr][k].id;
+							}
 					}
 					res = {
 						...res,
 						...(res.public_metrics ?? {})
-					}
+					};
+					extradata = res.includes;
 				}
-				log(res);
+				//else
+					log(inspect(res, 100, null, true));
+				// catch
+				//log(res);
 				status = {
 					id: BigInt(res.id_str),
 					//date: new Date(res.created_at),
@@ -155,6 +170,7 @@ do
 					text: res.text,
 					src: res.source,
 					trunc: res.truncated,
+					capture: cap,
 					replyto:
 						res.in_reply_to_status_id_str === null ?
 							null : BigInt(res.in_reply_to_status_id_str),
@@ -162,14 +178,21 @@ do
 						likes: res.favorite_count,
 						rts: res.retweet_count,
 						quotes: res.quote_count,
-						replies: res.reply_count
+						replies: res.reply_count,
+						bmarks: res.bookmark_count ?? 0,
+						views: res.impression_count ?? null
 					},
 					quote: res.is_quote_status ?? null,
 					geo: res.geo ?? null,
 					coords: res.coordinates ?? null,
 					place: res.place ?? null,
-					captime: new Date(ct)
+					captime: new Date(ct),
+					canreply: res.reply_settings ?? null,
+					maybesens: res.possibly_sensitive ?? null,
+					edits: (res.edit_history_tweet_ids ?? [null]).slice(1) // guessing goes from oldest to newest
 				};
+				if (res.hasOwnProperty("extended_tweet"))
+					status.text = res.extended_tweet.full_text;
 				//log(status);
 				break;
 			default:
@@ -187,6 +210,7 @@ do
 					url: entrylist[i].original
 				}));
 				captures = await req.json();
+				console.log(captures);
 			} catch {
 				overload >>= 2;
 				if (overload < 1)
@@ -198,7 +222,7 @@ do
 			}
 		}
 		
-		for (var j = 0; j < 100; j++)
+		//for (var j = 0; j < 100; j++)
 		{
 		}
 	}
