@@ -1,27 +1,27 @@
 
+'use strict';
+
 import {readFileSync, writeFileSync, mkdirSync} from 'fs';
 import {compress, decompress, CHECK_SHA256} from 'lzma-native';
 import {extname, basename, dirname} from 'path';
-import {deserialize, serialize} from 'bun:jsc';
-import {sleep, sleepSync} from 'bun';
+//import {deserialize, serialize} from 'bun:jsc';
+import {sleep, sleepSync} from 'bun'; // $
+import {'stringify' as q} from 'querystring';
 import {inspect} from 'util';
+import {parse} from 'node-html-parser'; // one export lol, but 20 dependencies :(
 import mime from 'mime/lite';
 import rl from 'readline-sync';
-import {parseFromString} from 'dom-parser';
-import {'stringify' as q} from 'querystring';
-'use strict';
 
 const [log, error] = [console.log, console.error];
 const channel = process.stdout, input = process.stdin;
 const w = (...a) => channel.write(...a);
 log("Loading");
 
-import {$} from 'bun';
-//log((await $`clear`.text())); // default clear func from --watch/--hot doesn't scroll back to the top
-const assert = (o,m="Object not valid.") => {
+const assert = (o,m="Object not valid.") => { // when integrating flow, use import instead
 	if (typeof o === 'undefined' || o === undefined || o === null || o === false)
 		throw m;
 };
+// import {UI, assert, canDraw} from 'flow';
 
 //																			 64								   96
 //																			 |								   |
@@ -40,7 +40,7 @@ const common_props = [
 	// and would be necessary to include in saved files;
 	// also automatically don't include properties which have no data or are null
 	"id", "id_str", "author_id",
-	"date", "text", "source", "truncated",
+	"date", "text", "source", "truncated", // what is this
 	"timestamp_ms", // appears invariably
 	"in_reply_to_status_id", "in_reply_to_status_id_str",
 	"in_reply_to_user_id", "in_reply_to_user_id_str",
@@ -69,6 +69,166 @@ const common_props = [
 	//referenced_tweets: [ { type: 'quoted', id: '1789230252218011788' } ]
 	//referenced_tweets: [ { type: 'replied_to', id: '1789773593053733304' } ]
 ];
+const format = (str, ...params) => str.replace(/(((?!%%)(.)|^)%)([1-9][0-9]*)/g,(...cap)=>cap[2]+params[parseInt(cap[4]-1)]);
+// want to do a selection builder just for the sake of pretty structuring or something
+const capture_url = /^https?:\/{2,3}web\.archive\.org\/web\/([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})((i[mf]|oe)_)?\/(https?:\/\/.+)/;
+const selector_bases = {
+	bs4_tweet: 'div.tweet.permalink-tweet',
+	bs4_stats: 'div.tweet-stats-container>ul.stats>li.js-stat-%1>a', // lol
+	canon_url: 'head>link[rel="canonical"]'
+};
+const node_props = [
+	"textContent",
+	"innerHTML"
+];
+const property_scanners = {
+	// covering captures pre-client-side-javascript-destruction
+	text: {
+		important: true,
+		tree: [
+			{ // from top to down, most expected and rawest form of property to most unusual if upper forms are missing
+				select: [selector_bases.bs4_tweet, "p.tweet-text"].join(' '),
+				value: "textContent" // get from attribute or text in node
+				// ^ string as key or call function on object (o)=>(o.getAttribute(...))
+				// if failed to find, don't store it :(
+			},
+			{
+				select: 'meta[property="og:description"]',
+				value: o=>o.getAttribute('content')
+			},
+		]
+	},
+	op: {
+		tree: [
+			{
+				select: selector_bases.bs4_tweet,
+				value: o=>o.getAttribute('data-screen-name')
+			},
+		]
+	},
+	date: {
+		important: true,
+		tree: [
+			{
+				select: [selector_bases.bs4_tweet, "._timestamp"].join(' '),
+				value: o=>new Date(parseInt(o.getAttribute('data-time-ms')))
+			},
+		]
+	},
+	"stats.likes": {
+		tree: [
+			{
+				select: format(selector_bases.bs4_stats, "favorites"),
+				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
+				// ^ to reduce this, make list of keys to detect if wanted value is a property or an attribute
+			},
+		]
+	},
+	"stats.rts": {
+		tree: [
+			{
+				select: format(selector_bases.bs4_stats, "retweets"),
+				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
+			},
+		]
+	},
+	"stats.replies": {
+		tree: [
+			{
+				select: [selector_bases.bs4_tweet, 'div.ProfileTweet-action--reply span.ProfileTweet-actionCountForPresentation'].join(' '),
+				value: o=>(isNaN(parseInt(o.text.trim()))?0:parseInt(o.text.trim()))
+			},
+		]
+	},
+	// capturing image URLs from HTML will probably be a half nightmare at this rate
+	replyto: {
+		tree: [
+			{
+				select: selector_bases.bs4_tweet,
+				value: o=>BigInt(o.getAttribute('data-conversation-id'))
+			},
+		]
+	},
+	captime: {
+		tree: [
+			{ // need to get this some way and not have to rely on the toolbar code
+				select: selector_bases.canon_url,
+				value: o=>{
+					var link = o.getAttribute('href'), caps = capture_url.exec(link);
+					return new Date(format("%1-%2-%3T%4:%5:%6.000Z", ...caps.slice(1,7)));
+				}
+			},
+		]
+	},
+	capture: {
+		tree: [ // i've locked myself into this...., but also to have it stored inside the capture helps decentralized page downloads have a concrete record of the source
+			{
+				important: true,
+				select: selector_bases.canon_url,
+				value: o=>o.getAttribute('href')
+			},
+		]
+	},
+}
+function scrape(doc, scanner)
+{
+	var builder = {};
+	for (var key in scanner)
+	{
+		var q = scanner[key], sel = null, acc = null, found = false;
+		for (var i = 0; i < q.tree.length; i++)
+		{
+			sel = doc.querySelector(q.tree[i].select);
+			if (!sel)
+				continue;
+			found = true;
+			acc = q.tree[i].value;
+			break;
+		}
+		var desc = builder;
+		if (!q.important && !found)
+			continue;
+		key.split('.').forEach((k,i,c)=>{
+			if (i<c.length-1)
+			{
+				if (!desc.hasOwnProperty(k))
+					desc[k] = {};
+				desc = desc[k];
+			}
+			else
+			{
+				var content = (
+					!found ? ("MISSING") : (typeof acc === 'function' ? acc(sel) : sel[acc])
+				);
+				if (typeof content === 'string')
+					content = content.trim();
+				desc[k] = content;
+			}
+		});
+	}
+	return builder;
+}
+const excludeable = {
+	null: (p) => !(p instanceof Date) && (
+		(p === null) || (typeof p === 'object' && Object.keys(p).length < 1) ||
+		(Array.isArray(p) && p.length < 1)
+	),
+	stats: (p) => {
+		for (var i in p)
+			if (p[i] < 1)
+				delete p[i];
+		return Object.keys(p).length < 1;
+	},
+	canreply: (p) => p === 'everyone',
+	maybesens: (p) => !p
+};
+function cleanup(o) // get rid of nuoll values
+{
+	Object.keys(o).forEach(i => {
+		if ((excludeable[i] ?? excludeable[null])(o[i],o,i))
+			delete o[i];
+	});
+}
 //const probably_missing = ["source", "truncate"];
 // some totally good users to test (maybe actually because of varying data, but also, LOTS OF DOWNLOADING!):
 // 322ahsiws, ptr__WESLEY
@@ -176,18 +336,29 @@ do {
 		var status = null;
 		
 		//log(id.toString(36) + ' ' + type);
+		w('\r'+' '.repeat(28)+"Status: "+id+" ("+id.toJSON()+")\r");
 		switch (type)
 		{
-			case 'htm': // who uses this (idiots)
+			case 'htm': // who uses this spelling (idiots)
 			case 'html':
 				//log(status);
-				w("\ngot html: "+entrylist[i].original);
-				//log(parseFromString(await req.text()));
+				//w("\ngot html: "+entrylist[i].original);
+				var	doc = parse(await req.text()),
+					status = scrape(doc, property_scanners);
+				if (status.op !== user_target)
+				{
+					console.error("Username mismatch: "+status.op+" =/= "+user_target);
+					break;
+				}
+				delete status.op;
+				cleanup(status);
+				status.format = type;
+				console.log(status);
+				test[id.toJSON()] = status;
 				break;
 			case 'json':
 				var res = await req.json();
 				var op = null;
-				w('\r'+' '.repeat(28)+"Status: "+id+" ("+id.toJSON()+")\r");
 				// skip if not actually by this user because
 				// somehow it redirects to others' tweets,
 				// and if id doesn't match
@@ -240,34 +411,27 @@ do {
 					geo: res.geo ?? null,
 					coords: res.coordinates ?? null,
 					place: res.place ?? null,
+					lang: res.lang ?? null,
 					captime: new Date(ct),
 					canreply: res.reply_settings ?? null,
 					maybesens: res.possibly_sensitive ?? null,
 					edits: (res.edit_history_tweet_ids ?? [null]).slice(1) // guessing goes from oldest to newest
 				};
-				const excludeable = {
-					null: (p) => !(p instanceof Date) && (
-						(p === null) || (typeof p === 'object' && Object.keys(p).length < 1) ||
-						(Array.isArray(p) && p.length < 1)
-					),
-					stats: (p) => {
-						for (var i in p)
-							if (p[i] < 1)
-								delete p[i];
-						return Object.keys(p).length < 1;
-					},
-					canreply: (p) => p === 'everyone',
-					maybesens: (p) => !p
-				};
-				Object.keys(status).forEach(i => {
-					if ((excludeable[i] ?? excludeable[null])(status[i],status,i))
-						delete status[i];
-				});
+				cleanup(status);
 				//log(res);
 				//w(res.timestamp_ms+"\r");
 				w(status.date.toISOString()+"\r");
 				if (res.hasOwnProperty("extended_tweet"))
 					status.text = res.extended_tweet.full_text;
+				if (res.hasOwnProperty("includes"))
+				{
+					if (res.includes.hasOwnProperty("media"))
+					{
+						if (!status.hasOwnProperty("media"))
+							status.media = [];
+						status.media.push(res.includes.media);
+					}
+				}
 				var missed_something = false;
 				var important = (o => { // maybe not
 					var i = {};
@@ -289,11 +453,16 @@ do {
 					Bun.gc(true); // seriously thinking GC in javascript actually works...
 				}
 				//log(status);
+				status.format = type;
 				test[id.toJSON()] = status;
 				break;
 			default:
 				error("unknown type from status "+id+": "+type);
 				break;
+				// replace with continue? if not needing to do anything after not finding something
+				// and so stuff that is found successfully, run something without it being in every case
+				// forgot also, whatever i need to separate in this case, can be put before continue
+				// and successful stuff after the switch
 		}
 		
 		if (false)
@@ -330,7 +499,6 @@ writeFileSync(user_target+"_statuses.json.xz",
 		dict_size: 1024*1024*128, blockSize:1024*1024*64
 	})
 );
-//log(deserialize(serialize(test)));
 
 log('\ndone (nope)');
 //process.exit(0);

@@ -2,9 +2,9 @@
   "name": "xrpt",
   "module": "main.js",
   "dependencies": {
-    "dom-parser": "^1.1.5",
     "lzma-native": "^8.0.6",
     "mime": "^4.0.4",
+    "node-html-parser": "^7.0.1",
     "readline-sync": "^1.4.10"
   },
   "scripts": {
