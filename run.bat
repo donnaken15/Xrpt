@@ -1,0 +1,1 @@
+start cmd /c bun start %* ^&^& pause
