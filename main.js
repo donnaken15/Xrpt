@@ -69,32 +69,49 @@ const common_props = [
 	//referenced_tweets: [ { type: 'quoted', id: '1789230252218011788' } ]
 	//referenced_tweets: [ { type: 'replied_to', id: '1789773593053733304' } ]
 ];
-const format = (str, ...params) => str.replace(/(((?!%%)(.)|^)%)([1-9][0-9]*)/g,(...cap)=>cap[2]+params[parseInt(cap[4]-1)]);
+const format = (str, ...params) => str.replace(/(((?!%%)(.)|^)%)([1-9][0-9]*)/g,(...cap)=>cap[2]+params[parseInt(cap[4]-1)]); // couldn't get %0 working, unless i messed something up >:(
 // want to do a selection builder just for the sake of pretty structuring or something
 const capture_url = /^https?:\/{2,3}web\.archive\.org\/web\/([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})((i[mf]|oe)_)?\/(https?:\/\/.+)/;
 const selector_bases = {
 	bs4_tweet: 'div.tweet.permalink-tweet',
 	bs4_stats: 'div.tweet-stats-container>ul.stats>li.js-stat-%1>a', // lol
-	canon_url: 'head>link[rel="canonical"]'
+	canon_url: ['html','head'].map(s=>s+'>link[rel="canonical"]').join(','),
+	starts_breaking: 'div[itemprop="hasPart"]',
+	match_id: 'meta[itemprop="identifier"][content="%i"]', // HACKY AND STUPID!!!!!
 };
 const node_props = [
 	"textContent",
 	"innerHTML"
 ];
+const quoted = /^["“](.+)["”]$/;
+function dequote(text)
+{
+	if (quoted.test(text))
+	{
+		log('quoted')
+		text = text.slice(1,-1);
+	}
+	return text;
+}
 const property_scanners = {
 	// covering captures pre-client-side-javascript-destruction
 	text: {
 		important: true,
 		tree: [
 			{ // from top to down, most expected and rawest form of property to most unusual if upper forms are missing
-				select: [selector_bases.bs4_tweet, "p.tweet-text"].join(' '),
+				select: [selector_bases.bs4_tweet, "p.tweet-text"],
 				value: "textContent" // get from attribute or text in node
 				// ^ string as key or call function on object (o)=>(o.getAttribute(...))
 				// if failed to find, don't store it :(
 			},
 			{
-				select: 'meta[property="og:description"]',
-				value: o=>o.getAttribute('content')
+				select: [selector_bases.starts_breaking, 'div[data-testid="tweetText"]>span'],
+				has: selector_bases.match_id, // HACKY AND STUPID!!!!!
+				value: "textContent"
+			},
+			{
+				select: 'meta[property="og:description"]', // why: “”
+				value: o=>dequote(o.getAttribute('content'))
 			},
 		]
 	},
@@ -113,6 +130,11 @@ const property_scanners = {
 				select: [selector_bases.bs4_tweet, "._timestamp"].join(' '),
 				value: o=>new Date(parseInt(o.getAttribute('data-time-ms')))
 			},
+			{
+				select: [selector_bases.starts_breaking, 'meta[itemprop="datePublished"]'],
+				has: selector_bases.match_id,
+				value: o=>new Date(o.getAttribute('content'))
+			},
 		]
 	},
 	"stats.likes": {
@@ -122,6 +144,11 @@ const property_scanners = {
 				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
 				// ^ to reduce this, make list of keys to detect if wanted value is a property or an attribute
 			},
+			/*{
+				select: [selector_bases.starts_breaking, 'meta[itemprop="datePublished"]'],
+				has: selector_bases.match_id,
+				value: o=>new Date(o.getAttribute('content'))
+			},*/
 		]
 	},
 	"stats.rts": {
@@ -137,6 +164,11 @@ const property_scanners = {
 			{
 				select: [selector_bases.bs4_tweet, 'div.ProfileTweet-action--reply span.ProfileTweet-actionCountForPresentation'].join(' '),
 				value: o=>(isNaN(parseInt(o.text.trim()))?0:parseInt(o.text.trim()))
+			},
+			{
+				select: [selector_bases.starts_breaking, 'meta[itemprop="commentCount"]'],
+				has: selector_bases.match_id,
+				value: o=>parseInt(o.getAttribute('content'))
 			},
 		]
 	},
@@ -155,41 +187,91 @@ const property_scanners = {
 				select: selector_bases.canon_url,
 				value: o=>{
 					var link = o.getAttribute('href'), caps = capture_url.exec(link);
+					if (caps === null)
+						return null;
 					return new Date(format("%1-%2-%3T%4:%5:%6.000Z", ...caps.slice(1,7)));
 				}
 			},
 		]
 	},
 	capture: {
-		tree: [ // i've locked myself into this...., but also to have it stored inside the capture helps decentralized page downloads have a concrete record of the source
+		important: true,
+		tree: [
+			// i've locked myself into this....,
+			// but also to have it stored inside the capture helps decentralized page downloads
+			// have a concrete record of the source... UNLESS IT'S PAST 2022!!
+			// (text can't be grabbed at that point anyway, screw javascript, as i write in javascript)
 			{
-				important: true,
 				select: selector_bases.canon_url,
 				value: o=>o.getAttribute('href')
 			},
 		]
 	},
 }
-function scrape(doc, scanner)
+var LOG_SCANNERS = Bun.env.LOG_SCANNERS==='1';
+function scrape(doc, scanner, id, bail_if_missing=[])
 {
 	var builder = {};
+	var scanners = {};
+	var no_hope = false;
 	for (var key in scanner)
 	{
-		var q = scanner[key], sel = null, acc = null, found = false;
+		var q = scanner[key], sel = null, acc = null, found = false, worked = null;
 		for (var i = 0; i < q.tree.length; i++)
 		{
-			sel = doc.querySelector(q.tree[i].select);
+			var qs = q.tree[i].select;
+			//log(qs);
+			if (Array.isArray(qs))
+				qs = qs.join(' ');
+			sel = doc.querySelector(qs.replaceAll('%i',id.toString()));
+			//log(sel);
 			if (!sel)
 				continue;
+			//log(sel.rawAttrs);
+			// HACKY AND STUPID!!!!!
+			if (q.tree[i].hasOwnProperty('has')) // how fitting
+			{
+				qs = q.tree[i].select;
+				var top = doc.querySelectorAll(
+					Array.isArray(qs)?
+					qs[0].replaceAll('%i',id.toString()):
+					qs.replaceAll('%i',id.toString())
+				);
+				var hasnt = true;
+				for (var j = 0; j < top.length; j++)
+					if (top[j].querySelector(q.tree[i].has.replaceAll('%i',id.toString())) !== null)
+					{
+						hasnt = false;
+						sel = top[j];
+						//log(sel.innerHTML.substring(0,9440));
+						//log(id);
+						//log(qs.slice(1).map(s=>s.replaceAll('%i',id.toString())).join(' '));
+						//log(q.tree[i]);
+						if (Array.isArray(qs))
+							sel = sel.querySelector(qs.slice(1).map(s=>s.replaceAll('%i',id.toString())).join(' '));
+						break;
+					}
+				if (hasnt || sel === null)
+					continue;
+				// this was infuriating me, but i realized, there was no text (2nd tweet):
+				// https://web.archive.org/web/20220705055201/https://twitter.com/ptr__WESLEY/status/1544197289941557248
+				// so i guess it makes sense.....
+			}
+			//log();
 			found = true;
 			acc = q.tree[i].value;
+			worked = i;
 			break;
 		}
 		var desc = builder;
+		if (!found && bail_if_missing.includes(key))
+		{
+			no_hope = true;
+		}
 		if (!q.important && !found)
 			continue;
-		key.split('.').forEach((k,i,c)=>{
-			if (i<c.length-1)
+		key.split('.').forEach((k,x,c)=>{
+			if (x<c.length-1)
 			{
 				if (!desc.hasOwnProperty(k))
 					desc[k] = {};
@@ -197,15 +279,30 @@ function scrape(doc, scanner)
 			}
 			else
 			{
-				var content = (
-					!found ? ("MISSING") : (typeof acc === 'function' ? acc(sel) : sel[acc])
-				);
+				var content = (!found ? ("MISSING") : (typeof acc === 'function' ? acc(sel) : sel[acc]));
+				if (found && LOG_SCANNERS)
+					scanners[key] = worked; // log which selector worked first
 				if (typeof content === 'string')
 					content = content.trim();
 				desc[k] = content;
 			}
 		});
 	}
+	if (LOG_SCANNERS)
+	{
+		for (var i in scanners) // die a-gnostics
+		{
+			var test = scanner[i].tree;
+			scanners[i] = {
+				worked_index: scanners[i],
+				worked: test[scanners[i]].select,
+				last: test.length-1
+			};
+		}
+		builder._scanners = scanners;
+	}
+	if (no_hope)
+		return null;
 	return builder;
 }
 const excludeable = {
@@ -222,7 +319,7 @@ const excludeable = {
 	canreply: (p) => p === 'everyone',
 	maybesens: (p) => !p
 };
-function cleanup(o) // get rid of nuoll values
+function cleanup(o) // get rid of null values
 {
 	Object.keys(o).forEach(i => {
 		if ((excludeable[i] ?? excludeable[null])(o[i],o,i))
@@ -254,6 +351,22 @@ if (user_target.startsWith('@'))
 	user_target = user_target.substr(1);
 const datefmt = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/;
 const status_filter = /^https?:\/{2}\/*(www\.)?twitter\.+com\/+(%23!)?[A-Z0-9_]+\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i;
+function concat_regex(...rs) // maybe make general toolbox style package with these specific funcs
+{
+	var flags = '';
+	var src = '';
+	rs.forEach((r,i)=>{
+		flags += r.flags;
+		var s = r.source;
+		if (s.startsWith('^') && i > 0)
+				s = s.slice(1);
+		if (s.endsWith('$') && i < rs.length-1)
+			s = s.slice(-1);
+		src += s;
+	});
+	// too lazy to figure out the flags part myself https://stackoverflow.com/questions/185510
+	return new RegExp(src, flags.split("").sort().join("").replace(/(.)(?=.*\1)/g, ""));
+}
 // (\/+(likes|retweets(\/+with_comments)?))?
 const props = {
 	fields: ["original","mimetype","statuscode","timestamp","endtimestamp","groupcount","uniqcount"],
@@ -323,37 +436,58 @@ do {
 	
 	for (var i = 0; i < entrylist.length; i++)
 	{
-		var cc = entrylist[i].uniqcount;
-		var cap = ns+"0if_/"+entrylist[i].original;
-		var req = (await fetch(cap));
-		var ct =
+		var	cc = entrylist[i].uniqcount, req,
+			cap = ns+"0if_/"+entrylist[i].original, ct =
 			req.headers.get("x-archive-orig-last-modified") ??
 			req.headers.get("x-archive-orig-date") ??
 			req.headers.get("memento-datetime");
+		try {
+			req = await fetch(cap);
+		} catch(why) {
+			error('Failed request (status '+id+')');
+			error(why);
+			continue;
+		}
 		var type = mime.getExtension(req.headers.get('content-type'));
 		var id = BigInt(status_filter.exec(entrylist[i].original).groups.status);
 		// 2024-01-01T00:00:00.000Z
 		var status = null;
 		
+		if (!req.ok)
+		{
+			error('Failed request (status '+id+'): '+req.status+' '+req.statusText+'');
+			continue;
+		}
+		// in a case of scraping multiple accounts,
+		// if got two handles of the same account,
+		// should probably merge into one array
+		
 		//log(id.toString(36) + ' ' + type);
-		w('\r'+' '.repeat(28)+"Status: "+id+" ("+id.toJSON()+")\r");
+		w('\r'+' '.repeat(50)+"Status: "+id+" ("+id.toJSON()+")\r");
 		switch (type)
 		{
 			case 'htm': // who uses this spelling (idiots)
 			case 'html':
 				//log(status);
 				//w("\ngot html: "+entrylist[i].original);
-				var	doc = parse(await req.text()),
-					status = scrape(doc, property_scanners);
-				if (status.op !== user_target)
+				if (Bun.env.LOG_HTML_RES==='1')
+					log(req);
+				// hmm https://bun.sh/docs/runtime/env#configuring-bun
+				var	doc = parse(await req.text()), status = scrape(doc, property_scanners, id, ['text']);
+				if (status === null)
 				{
-					console.error("Username mismatch: "+status.op+" =/= "+user_target);
+					error("Could not get necessary information (status "+id+")");
+					continue;
+				}
+				if (status.hasOwnProperty("op") && status.op.toLowerCase() !== user_target.toLowerCase())
+				{
+					error("Username mismatch: "+status.op+" =/= "+user_target);
 					break;
 				}
 				delete status.op;
 				cleanup(status);
 				status.format = type;
-				console.log(status);
+				//log(status);
 				test[id.toJSON()] = status;
 				break;
 			case 'json':
@@ -362,6 +496,9 @@ do {
 				// skip if not actually by this user because
 				// somehow it redirects to others' tweets,
 				// and if id doesn't match
+				// same with HTML......
+				// or if it's because they retweeted it..?
+				// seeing names that were mutual to an account sometimes
 				var extradata = null;
 				if (res.hasOwnProperty('data')) // wtf is this https://web.archive.org/web/20221210111551/https://twitter.com/ptr__WESLEY/status/1601536165697310720
 				{
@@ -384,6 +521,7 @@ do {
 					delete res.public_metrics;
 					extradata = res.includes;
 				}
+				extradata = extradata ?? {};
 				//else
 					//log(inspect(res, 100, null, true));
 				// catch
@@ -423,13 +561,13 @@ do {
 				w(status.date.toISOString()+"\r");
 				if (res.hasOwnProperty("extended_tweet"))
 					status.text = res.extended_tweet.full_text;
-				if (res.hasOwnProperty("includes"))
+				//if (res.hasOwnProperty("includes")) // uhhh
 				{
-					if (res.includes.hasOwnProperty("media"))
+					if (extradata.hasOwnProperty("media"))
 					{
 						if (!status.hasOwnProperty("media"))
 							status.media = [];
-						status.media.push(res.includes.media);
+						status.media.push(extradata.media);
 					}
 				}
 				var missed_something = false;
@@ -462,7 +600,7 @@ do {
 				// replace with continue? if not needing to do anything after not finding something
 				// and so stuff that is found successfully, run something without it being in every case
 				// forgot also, whatever i need to separate in this case, can be put before continue
-				// and successful stuff after the switch
+				// and successful stuff after the switch, besides scoped stuff
 		}
 		
 		if (false)
@@ -476,7 +614,7 @@ do {
 					url: entrylist[i].original
 				}));
 				captures = await req.json();
-				console.log(captures);
+				log(captures);
 			} catch {
 				error("Failed to load timeline list");
 			}
@@ -493,12 +631,15 @@ do {
 
 //log(test);
 //writeFileSync("test.xz", await compress(Buffer(64), {check:lzma.CHECK_SHA256, preset:9, synchronous:true, dict_size: 1024*1024*128, blockSize:1024*1024*64}));
-writeFileSync(user_target+"_statuses.json.xz",
+writeFileSync(user_target+"_statuses.json", JSON.stringify(test));
+
+// stupid thing is cutting off
+/*writeFileSync(user_target+"_statuses.json.xz",
 	await compress((true ? JSON.stringify : serialize)(test, null, '\t'), { // bigger in compression with serialize, HOW
 		preset:9, synchronous:true, check:CHECK_SHA256, // why
 		dict_size: 1024*1024*128, blockSize:1024*1024*64
 	})
-);
+);*/
 
 log('\ndone (nope)');
 //process.exit(0);
