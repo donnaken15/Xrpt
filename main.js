@@ -78,12 +78,18 @@ const selector_bases = {
 	canon_url: ['html','head'].map(s=>s+'>link[rel="canonical"]').join(','),
 	starts_breaking: 'div[itemprop="hasPart"]',
 	match_id: 'meta[itemprop="identifier"][content="%i"]', // HACKY AND STUPID!!!!!
+	statz_2022: (p) => ({
+		select: [selector_bases.starts_breaking, 'div[itemprop="interactionStatistic"]', 'meta[itemprop="name"][content="'+p+'"]'],
+		has: selector_bases.match_id,
+		value: o=>parseInt(o.parentNode.querySelector('meta[itemprop="userInteractionCount"]').getAttribute('content')),
+		test: "----------!-!-!-!-!-!-!-!-!-!-!-!-----------------------------" // marker for my poor eyes
+	})
 };
 const node_props = [
 	"textContent",
 	"innerHTML"
 ];
-const quoted = /^["“](.+)["”]$/;
+const quoted = /^["“].+["”]$/;
 function dequote(text)
 {
 	if (quoted.test(text))
@@ -123,6 +129,19 @@ const property_scanners = {
 			},
 		]
 	},
+	id: {
+		tree: [
+			{
+				select: selector_bases.bs4_tweet,
+				value: o=>o.getAttribute('data-tweet-id')
+			},
+			{
+				select: [selector_bases.starts_breaking, 'meta[itemprop="identifier"]'],
+				has: selector_bases.match_id,
+				value: o=>BigInt(o.getAttribute('content'))
+			},
+		]
+	},
 	date: {
 		important: true,
 		tree: [
@@ -144,11 +163,7 @@ const property_scanners = {
 				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
 				// ^ to reduce this, make list of keys to detect if wanted value is a property or an attribute
 			},
-			/*{
-				select: [selector_bases.starts_breaking, 'meta[itemprop="datePublished"]'],
-				has: selector_bases.match_id,
-				value: o=>new Date(o.getAttribute('content'))
-			},*/
+			statz_2022('Likes'),
 		]
 	},
 	"stats.rts": {
@@ -157,6 +172,12 @@ const property_scanners = {
 				select: format(selector_bases.bs4_stats, "retweets"),
 				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
 			},
+			statz_2022('Retweets'),
+		]
+	},
+	"stats.qrts": {
+		tree: [
+			statz_2022('Quotes'),
 		]
 	},
 	"stats.replies": {
@@ -170,6 +191,7 @@ const property_scanners = {
 				has: selector_bases.match_id,
 				value: o=>parseInt(o.getAttribute('content'))
 			},
+			statz_2022('Replies'),
 		]
 	},
 	// capturing image URLs from HTML will probably be a half nightmare at this rate
@@ -407,6 +429,7 @@ do {
 		error("No URLs found under user "+user_target+".");
 		break;
 	}
+	log("Number of items got: "+(overload>=entrylist.length?'>=':'')+entrylist.length);
 	log("Sorting...");
 	entrylist = entrylist.slice(1).map(e => {
 		if (i === 0) return null;
@@ -485,10 +508,6 @@ do {
 					break;
 				}
 				delete status.op;
-				cleanup(status);
-				status.format = type;
-				//log(status);
-				test[id.toJSON()] = status;
 				break;
 			case 'json':
 				var res = await req.json();
@@ -555,10 +574,8 @@ do {
 					maybesens: res.possibly_sensitive ?? null,
 					edits: (res.edit_history_tweet_ids ?? [null]).slice(1) // guessing goes from oldest to newest
 				};
-				cleanup(status);
 				//log(res);
 				//w(res.timestamp_ms+"\r");
-				w(status.date.toISOString()+"\r");
 				if (res.hasOwnProperty("extended_tweet"))
 					status.text = res.extended_tweet.full_text;
 				//if (res.hasOwnProperty("includes")) // uhhh
@@ -590,18 +607,15 @@ do {
 					gc_interval = 0;
 					Bun.gc(true); // seriously thinking GC in javascript actually works...
 				}
-				//log(status);
-				status.format = type;
-				test[id.toJSON()] = status;
 				break;
 			default:
 				error("unknown type from status "+id+": "+type);
-				break;
-				// replace with continue? if not needing to do anything after not finding something
-				// and so stuff that is found successfully, run something without it being in every case
-				// forgot also, whatever i need to separate in this case, can be put before continue
-				// and successful stuff after the switch, besides scoped stuff
+				continue;
 		}
+		cleanup(status);
+		w(type.padEnd(4)+' '+status.date.toISOString()+"\r");
+		status.format = type;
+		test[id.toJSON()] = status;
 		
 		if (false)
 		{
