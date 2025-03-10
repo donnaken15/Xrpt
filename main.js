@@ -9,6 +9,7 @@ import {sleep, sleepSync} from 'bun'; // $
 import {'stringify' as q} from 'querystring';
 import {inspect} from 'util';
 import {parse} from 'node-html-parser'; // one export lol, but 20 dependencies :(
+import {detailedDiff} from 'deep-object-diff';
 import mime from 'mime/lite';
 import rl from 'readline-sync';
 
@@ -70,8 +71,53 @@ const common_props = [
 	//referenced_tweets: [ { type: 'replied_to', id: '1789773593053733304' } ]
 ];
 const format = (str, ...params) => str.replace(/(((?!%%)(.)|^)%)([1-9][0-9]*)/g,(...cap)=>cap[2]+params[parseInt(cap[4]-1)]); // couldn't get %0 working, unless i messed something up >:(
+function concat_regex(...rs) // maybe make general toolbox style package with these specific funcs
+{
+	var flags = '';
+	var src = '';
+	rs.forEach((r,i)=>{
+		flags += r.flags;
+		var s = r.source;
+		if (s.startsWith('^') && i > 0)
+			s = s.slice(1);
+		if (s.endsWith('$') && i < rs.length-1)
+			s = s.slice(0,-1);
+		src += s;
+	});
+	// too lazy to figure out the flags part myself https://stackoverflow.com/questions/185510
+	return new RegExp(src, flags.split("").sort().join("").replace(/(.)(?=.*\1)/g, ""));
+}
+function deduce(a,b,x=[])
+{
+	a = {...a};
+	b = {...b};
+	x.forEach(k=>{
+		if (a.hasOwnProperty(k))
+			delete a[k];
+		if (b.hasOwnProperty(k))
+			delete b[k];
+	});
+	var diff = detailedDiff(a,b);
+	diff.first = a;
+	var style = {
+		first: { prefix: ' ', color: 'lightgray' },
+		added: { prefix: '+', color: 'lime' },
+		deleted: { prefix: '-', color: 'red' },
+		updated: { prefix: '=', color: [127, 213, 250] }
+	}
+	var noDiff = true;
+	Object.keys(style).forEach(s=>{
+		if (s === 'first')
+			return;
+		if (Object.keys(diff[s]).length > 0)
+			noDiff = false;
+	});
+	return (noDiff ? '' : Object.keys(style).map(s=>Bun.color(style[s].color,'ansi')+style[s].prefix+inspect({...diff[s]},100,null)).join('\n')+'\n\x1b[0m');
+}
+const datefmt = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/;
+const capture_url = concat_regex(/^https?:\/{2,3}web\.archive\.org\/web\//,datefmt,/((i[mf]|oe)_)?\/(https?:\/\/.+)/);
+const status_filter = /^https?:\/{2}\/*(www\.)?twitter\.+com\/+(%23!)?[A-Z0-9_]+\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i;
 // want to do a selection builder just for the sake of pretty structuring or something
-const capture_url = /^https?:\/{2,3}web\.archive\.org\/web\/([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})((i[mf]|oe)_)?\/(https?:\/\/.+)/;
 const selector_bases = {
 	bs4_tweet: 'div.tweet.permalink-tweet',
 	bs4_stats: 'div.tweet-stats-container>ul.stats>li.js-stat-%1>a', // lol
@@ -163,7 +209,7 @@ const property_scanners = {
 				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
 				// ^ to reduce this, make list of keys to detect if wanted value is a property or an attribute
 			},
-			statz_2022('Likes'),
+			selector_bases.statz_2022('Likes'),
 		]
 	},
 	"stats.rts": {
@@ -172,12 +218,12 @@ const property_scanners = {
 				select: format(selector_bases.bs4_stats, "retweets"),
 				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
 			},
-			statz_2022('Retweets'),
+			selector_bases.statz_2022('Retweets'),
 		]
 	},
 	"stats.qrts": {
 		tree: [
-			statz_2022('Quotes'),
+			selector_bases.statz_2022('Quotes'), // did quotes not exist as a separate metric before?
 		]
 	},
 	"stats.replies": {
@@ -191,7 +237,7 @@ const property_scanners = {
 				has: selector_bases.match_id,
 				value: o=>parseInt(o.getAttribute('content'))
 			},
-			statz_2022('Replies'),
+			selector_bases.statz_2022('Replies'),
 		]
 	},
 	// capturing image URLs from HTML will probably be a half nightmare at this rate
@@ -210,8 +256,11 @@ const property_scanners = {
 				value: o=>{
 					var link = o.getAttribute('href'), caps = capture_url.exec(link);
 					if (caps === null)
+					{
+						error(link);
 						return null;
-					return new Date(format("%1-%2-%3T%4:%5:%6.000Z", ...caps.slice(1,7)));
+					}
+					return new Date(...caps.slice(1,7)); // I'M STUPID
 				}
 			},
 		]
@@ -328,7 +377,7 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 	return builder;
 }
 const excludeable = {
-	null: (p) => !(p instanceof Date) && (
+	null: p => !(p instanceof Date) && (
 		(p === null) || (typeof p === 'object' && Object.keys(p).length < 1) ||
 		(Array.isArray(p) && p.length < 1)
 	),
@@ -338,10 +387,11 @@ const excludeable = {
 				delete p[i];
 		return Object.keys(p).length < 1;
 	},
-	canreply: (p) => p === 'everyone',
-	maybesens: (p) => !p
+	lang: p => p === 'en',
+	canreply: p => p === 'everyone',
+	maybesens: p => !p
 };
-function cleanup(o) // get rid of null values
+function cleanup(o) // get rid of null or redundant values (no metrics)
 {
 	Object.keys(o).forEach(i => {
 		if ((excludeable[i] ?? excludeable[null])(o[i],o,i))
@@ -371,91 +421,63 @@ do {
 log("Processing "+user_target);
 if (user_target.startsWith('@'))
 	user_target = user_target.substr(1);
-const datefmt = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/;
-const status_filter = /^https?:\/{2}\/*(www\.)?twitter\.+com\/+(%23!)?[A-Z0-9_]+\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i;
-function concat_regex(...rs) // maybe make general toolbox style package with these specific funcs
-{
-	var flags = '';
-	var src = '';
-	rs.forEach((r,i)=>{
-		flags += r.flags;
-		var s = r.source;
-		if (s.startsWith('^') && i > 0)
-				s = s.slice(1);
-		if (s.endsWith('$') && i < rs.length-1)
-			s = s.slice(-1);
-		src += s;
-	});
-	// too lazy to figure out the flags part myself https://stackoverflow.com/questions/185510
-	return new RegExp(src, flags.split("").sort().join("").replace(/(.)(?=.*\1)/g, ""));
-}
 // (\/+(likes|retweets(\/+with_comments)?))?
-const props = {
-	fields: ["original","mimetype","statuscode","timestamp","endtimestamp","groupcount","uniqcount"],
-	types: [,,'int','date','date','int','int']
-};
+const field_types = {
+	"timestamp": "date",
+	"statuscode": "int",
+}
+function csvf2json(_) {
+	var list = Array.from(_);
+	var fields = list.shift();
+	return list.map(e=>{
+		var o = {};
+		e.forEach((val,i)=>{
+			var col = fields[i];
+			switch (field_types[col])
+			{
+				case 'int':
+					val = (val === '-') ? null : parseInt(val);
+					break;
+				case 'date':
+					val = new Date(...datefmt.exec(val).slice(1));
+					break;
+			}
+			o[col] = val;
+		});
+		return o;
+	});
+}
+const best_fields = ["original","mimetype","statuscode","timestamp"];
+const _2XX_only = "!statuscode:"+(/[45]..|301/.source);
+// ^ filter this common stuff because i then wonder what other specific codes get saved and in what scenarios
 const host = "https://web.archive.org/";
 const ns = host+"web/";
 // also scrape main page
-const overload_default = 100000;
-var overload = overload_default;
+const api_url = (endp,params,filter=[]) => (host+escape(endp)+'?'+q(params)+(filter.map(s=>'&filter='+escape(s))));
 do {
-	// read indivdual pages of wildcard search if even necessary
 	var entrylist = null;
-	// TODO: do-while narrow down first digits to paginate status list that exceeds overload
 	log("Loading "+user_target+"/status/*");
-	try {
-		var req = await fetch(ns+"timemap/json"+"?"+q({
-			url: "https://twitter.com/"+user_target+"/status/",
-			matchType: "prefix",
-			collapse: "urlkey",
-			output: "json",
-			fl: props.fields.toString(),
-			filter: "!statuscode:[45]..", // regex :thonk:
-			limit: overload
-		}));
-		entrylist = await req.json();
-	} catch {
-		if ((overload >>= 2) < 1)
-		{
-			error("Failed to load");
-			break;
-		}
-		continue;
-	}
+	// https://archive.org/developers/wayback-cdx-server.html
+	// https://web.archive.org/cdx/search/xd?output=json&fl=mimetype,statuscode,timestamp&filter=!statuscode:[45]..|301|-&url=http://twitter.com/pewdiepie/status/368867039495979009
+	// https://web.archive.org/cdx/search/xd?output=json&matchType=prefix&fl=original,mimetype,statuscode,timestamp&filter=!statuscode:[45]..|301|-&matchType=prefix&url=http://twitter.com/322ahsiws/status/
+	// ^ HIDDEN IN PLAIN SIGHT!!
+	// http://docs.oracle.com/javase/6/docs/api/java/util/regex/Pattern.html // google suggests that syntax doesn't change much besides stuff involving ^$
+	// gzip setting is not working
+	var req = await fetch(api_url("cdx/search/xd", { // showResumeKey for paginating, but i don't care to implement that right now
+		output: "json", url: "twitter.com/"+user_target+"/status/", matchType: "prefix", fl: best_fields.toString()
+	}, [ _2XX_only ]));
+	entrylist = await req.json();
 	assert(entrylist, "Entry list not valid.");
 	if (entrylist.length < 1)
 	{
 		error("No URLs found under user "+user_target+".");
 		break;
 	}
-	log("Number of items got: "+(overload>=entrylist.length?'>=':'')+entrylist.length);
+	log("Number of captures got: "+(entrylist.length-1));
 	log("Sorting...");
-	entrylist = entrylist.slice(1).map(e => {
-		if (i === 0) return null;
-		var obj = {};
-		for (var i = 0; i < props.fields.length; i++)
-		{
-			var field = props.fields[i];
-			if (field === "mimetype")
-			{
-				if (["text/html","application/json","unk"].indexOf(e[i]) < 0)
-					return e;
-			}
-			var value = e[i];
-			switch (props.types[i])
-			{
-				case 'int':
-					value = (value === '-') ? null : parseInt(value);
-					break;
-				case 'date':
-					value = new Date(...datefmt.exec(value).slice(1));
-					break;
-			}
-			obj[field] = value;
-		}
-		return obj;
-	}).filter(e => e !== null && status_filter.test(e.original)).sort((a,b)=>a.timestamp-b.timestamp);
+	entrylist = csvf2json(entrylist).
+		filter(e=>status_filter.test(e.original)).
+		sort((a,b)=>status_filter.exec(a.original).groups.status-status_filter.exec(b.original).groups.status);
 	
 	for (var i = 0; i < entrylist.length; i++)
 	{
@@ -494,7 +516,8 @@ do {
 				//log(status);
 				//w("\ngot html: "+entrylist[i].original);
 				if (Bun.env.LOG_HTML_RES==='1')
-					log(req);
+					if (!req.ok)
+						log(req);
 				// hmm https://bun.sh/docs/runtime/env#configuring-bun
 				var	doc = parse(await req.text()), status = scrape(doc, property_scanners, id, ['text']);
 				if (status === null)
@@ -514,8 +537,7 @@ do {
 				var op = null;
 				// skip if not actually by this user because
 				// somehow it redirects to others' tweets,
-				// and if id doesn't match
-				// same with HTML......
+				// and if id doesn't match, same with HTML......
 				// or if it's because they retweeted it..?
 				// seeing names that were mutual to an account sometimes
 				var extradata = null;
@@ -601,51 +623,38 @@ do {
 					log("\n\x1b[91mMissed properties:\x1b[0m");
 					log(inspect(important, 100, null, true));
 				}
-				if (gc_interval++ >= 50)
-				{
-					//log('\n'+inspect(test, 100, null, true));
-					gc_interval = 0;
-					Bun.gc(true); // seriously thinking GC in javascript actually works...
-				}
 				break;
 			default:
 				error("unknown type from status "+id+": "+type);
 				continue;
 		}
 		cleanup(status);
-		w(type.padEnd(4)+' '+status.date.toISOString()+"\r");
+		var els = entrylist.length.toString();
+		w('\x1b[35m  ['+i.toString().padStart(els.length)+'/'+els+']\x1b[0m '+
+			'\x1b[33m'+type.padEnd(4)+' \x1b[36m'+(isNaN(status.date)?'MISSING DATE??':status.date.toISOString())+'\x1b[0m\r');
 		status.format = type;
-		test[id.toJSON()] = status;
-		
-		if (false)
+		var idstr = id.toJSON();
+		if (test.hasOwnProperty(idstr))
 		{
-			// https://web.archive.org/__wb/sparkline?output=json&url=https%3A%2F%2Ftwitter.com%2Fptr__WESLEY%2Fstatus%2F1520138659554603008&collection=web
-			var captures;
-			try {
-				var req = await fetch(host+"__wb/sparkline"+"?"+q({ // 404 directly but not on timeline view HOW
-					output: "json",
-					collection: "web",
-					url: entrylist[i].original
-				}));
-				captures = await req.json();
-				log(captures);
-			} catch {
-				error("Failed to load timeline list");
-			}
+			// compare differences between snapshots like stats
+			log(deduce(test[idstr],status,['captime']));
+			Object.assign(test[idstr],status);
 		}
-		
-		//for (var j = 0; j < 100; j++)
+		else
+			test[idstr] = status;
+		if (gc_interval++ >= 50)
 		{
+			//log('\n'+inspect(test, 100, null, true));
+			gc_interval = 0;
+			Bun.gc(true); // seriously thinking GC in javascript actually works...
 		}
 	}
-	
-	overload = overload_default;
 	break;
 } while (true);
 
 //log(test);
 //writeFileSync("test.xz", await compress(Buffer(64), {check:lzma.CHECK_SHA256, preset:9, synchronous:true, dict_size: 1024*1024*128, blockSize:1024*1024*64}));
-writeFileSync(user_target+"_statuses.json", JSON.stringify(test));
+writeFileSync(user_target+"_statuses.json", JSON.stringify(test,null,'\t'));
 
 // stupid thing is cutting off
 /*writeFileSync(user_target+"_statuses.json.xz",
