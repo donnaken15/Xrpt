@@ -16,6 +16,22 @@ import rl from 'readline-sync';
 const [log, error] = [console.log, console.error];
 const channel = process.stdout, input = process.stdin;
 const w = (...a) => channel.write(...a);
+
+const user_filter = /^\s*@?([A-Z0-9_]+)\s*$/i;
+const use_param = process.argv.length > 2;
+var user_target = null;
+do {
+	user_target = (use_param ? process.argv[2] : rl.question("Enter username: ")).trim(); // WAIT WHY DOES THIS USE POWERSHELL // GTF-OFF THIS
+	// IT'S ALSO CPU CONSUMING TO EVEN INITIALIZE, THE DEVELOPER OF THIS PACKAGE SHOULD HAVE THEIR HOUSE SEARCHED!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+	if (user_target === 'i' || user_target === '' || !user_filter.test(user_target))
+	{
+		error("Invalid username, retry.");
+		if (use_param)
+			process.exit(1);
+	}
+	else
+		break;
+} while (true);
 log("Loading");
 
 const assert = (o,m="Object not valid.") => { // when integrating flow, use import instead
@@ -24,15 +40,13 @@ const assert = (o,m="Object not valid.") => { // when integrating flow, use impo
 };
 // import {UI, assert, canDraw} from 'flow';
 
-//																			 64								   96
-//																			 |								   |
+//																			64								 96
+//																			|								 |
 const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
 //const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz  !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ';
 BigInt.prototype.toJSON = function() {
 	var _ = '', val = this, rdx = BigInt(bc.length);
-	do {
-		_ = bc[parseInt(val % rdx)] + _;
-	} while (val >= rdx, val /= rdx);
+	do { _ = bc[parseInt(val % rdx)] + _; } while (val >= rdx, val /= rdx);
 	return 'n' + _;
 };
 const common_props = [
@@ -112,23 +126,28 @@ function deduce(a,b,x=[])
 		if (Object.keys(diff[s]).length > 0)
 			noDiff = false;
 	});
-	return (noDiff ? '' : Object.keys(style).map(s=>Bun.color(style[s].color,'ansi')+style[s].prefix+inspect({...diff[s]},100,null)).join('\n')+'\n\x1b[0m');
+	return (noDiff ? '' : Object.keys(style).map(s=>'\n'+Bun.color(style[s].color,'ansi')+
+		style[s].prefix+inspect(JSON.parse(JSON.stringify(diff[s]))/*disgusting*/,100,null)).join('\n')+'\n\x1b[0m');
 }
 const datefmt = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/;
 const capture_url = concat_regex(/^https?:\/{2,3}web\.archive\.org\/web\//,datefmt,/((i[mf]|oe)_)?\/(https?:\/\/.+)/);
 const status_filter = /^https?:\/{2}\/*(www\.)?twitter\.+com\/+(%23!)?[A-Z0-9_]+\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i;
-// want to do a selection builder just for the sake of pretty structuring or something
+const placebo = p => p;
 const selector_bases = {
 	bs4_tweet: 'div.tweet.permalink-tweet',
 	bs4_stats: 'div.tweet-stats-container>ul.stats>li.js-stat-%1>a', // lol
 	canon_url: ['html','head'].map(s=>s+'>link[rel="canonical"]').join(','),
 	starts_breaking: 'div[itemprop="hasPart"]',
 	match_id: 'meta[itemprop="identifier"][content="%i"]', // HACKY AND STUPID!!!!!
-	statz_2022: (p) => ({
+	statz_2022: p => ({
 		select: [selector_bases.starts_breaking, 'div[itemprop="interactionStatistic"]', 'meta[itemprop="name"][content="'+p+'"]'],
 		has: selector_bases.match_id,
-		value: o=>parseInt(o.parentNode.querySelector('meta[itemprop="userInteractionCount"]').getAttribute('content')),
-		test: "----------!-!-!-!-!-!-!-!-!-!-!-!-----------------------------" // marker for my poor eyes
+		value: o=>parseInt(o.parentNode.querySelector('meta[itemprop="userInteractionCount"]').getAttribute('content'))
+	}),
+	hate_this_site: (proc=placebo, ...p) => ({
+		select: [selector_bases.starts_breaking, ...p],
+		has: selector_bases.match_id,
+		value: o=>proc(o.getAttribute('content'))
 	})
 };
 const node_props = [
@@ -173,6 +192,8 @@ const property_scanners = {
 				select: selector_bases.bs4_tweet,
 				value: o=>o.getAttribute('data-screen-name')
 			},
+			selector_bases.hate_this_site(placebo, 'div[itemprop="citation"]', 'meta[itemprop="additionalName"]'), // from retweets
+			selector_bases.hate_this_site(placebo, 'div[itemprop="author"]', 'meta[itemprop="additionalName"]'),
 		]
 	},
 	id: {
@@ -181,11 +202,7 @@ const property_scanners = {
 				select: selector_bases.bs4_tweet,
 				value: o=>o.getAttribute('data-tweet-id')
 			},
-			{
-				select: [selector_bases.starts_breaking, 'meta[itemprop="identifier"]'],
-				has: selector_bases.match_id,
-				value: o=>BigInt(o.getAttribute('content'))
-			},
+			selector_bases.hate_this_site(BigInt, 'meta[itemprop="identifier"]'),
 		]
 	},
 	date: {
@@ -195,11 +212,7 @@ const property_scanners = {
 				select: [selector_bases.bs4_tweet, "._timestamp"].join(' '),
 				value: o=>new Date(parseInt(o.getAttribute('data-time-ms')))
 			},
-			{
-				select: [selector_bases.starts_breaking, 'meta[itemprop="datePublished"]'],
-				has: selector_bases.match_id,
-				value: o=>new Date(o.getAttribute('content'))
-			},
+			selector_bases.hate_this_site(p=>new Date(p), 'meta[itemprop="datePublished"]'),
 		]
 	},
 	"stats.likes": {
@@ -221,7 +234,7 @@ const property_scanners = {
 			selector_bases.statz_2022('Retweets'),
 		]
 	},
-	"stats.qrts": {
+	"stats.quotes": {
 		tree: [
 			selector_bases.statz_2022('Quotes'), // did quotes not exist as a separate metric before?
 		]
@@ -230,13 +243,9 @@ const property_scanners = {
 		tree: [
 			{
 				select: [selector_bases.bs4_tweet, 'div.ProfileTweet-action--reply span.ProfileTweet-actionCountForPresentation'].join(' '),
-				value: o=>(isNaN(parseInt(o.text.trim()))?0:parseInt(o.text.trim()))
+				value: o=>(isNaN(o)?0:parseInt(o)) // these number processing funcs automatically trim blank space like .trim()
 			},
-			{
-				select: [selector_bases.starts_breaking, 'meta[itemprop="commentCount"]'],
-				has: selector_bases.match_id,
-				value: o=>parseInt(o.getAttribute('content'))
-			},
+			selector_bases.hate_this_site(parseInt, 'meta[itemprop="commentCount"]'),
 			selector_bases.statz_2022('Replies'),
 		]
 	},
@@ -247,6 +256,7 @@ const property_scanners = {
 				select: selector_bases.bs4_tweet,
 				value: o=>BigInt(o.getAttribute('data-conversation-id'))
 			},
+			selector_bases.hate_this_site(p=>BigInt(status_filter.exec(p).groups.status), 'meta[itemprop="isPartOf"]'),
 		]
 	},
 	captime: {
@@ -291,14 +301,11 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 		for (var i = 0; i < q.tree.length; i++)
 		{
 			var qs = q.tree[i].select;
-			//log(qs);
 			if (Array.isArray(qs))
 				qs = qs.join(' ');
 			sel = doc.querySelector(qs.replaceAll('%i',id.toString()));
-			//log(sel);
 			if (!sel)
 				continue;
-			//log(sel.rawAttrs);
 			// HACKY AND STUPID!!!!!
 			if (q.tree[i].hasOwnProperty('has')) // how fitting
 			{
@@ -314,10 +321,6 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 					{
 						hasnt = false;
 						sel = top[j];
-						//log(sel.innerHTML.substring(0,9440));
-						//log(id);
-						//log(qs.slice(1).map(s=>s.replaceAll('%i',id.toString())).join(' '));
-						//log(q.tree[i]);
 						if (Array.isArray(qs))
 							sel = sel.querySelector(qs.slice(1).map(s=>s.replaceAll('%i',id.toString())).join(' '));
 						break;
@@ -350,17 +353,23 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 			}
 			else
 			{
-				var content = (!found ? ("MISSING") : (typeof acc === 'function' ? acc(sel) : sel[acc]));
-				if (found && LOG_SCANNERS)
-					scanners[key] = worked; // log which selector worked first
-				if (typeof content === 'string')
-					content = content.trim();
-				desc[k] = content;
+				try {
+					var content = (!found ? ("MISSING") : (typeof acc === 'function' ? acc(sel) : sel[acc]));
+					if (found && LOG_SCANNERS)
+						scanners[key] = worked; // log which selector worked first
+					if (typeof content === 'string')
+						content = content.trim();
+					desc[k] = content;
+				} catch(e) {
+					console.error(e);
+					console.error(acc);
+				}
 			}
 		});
 	}
 	if (LOG_SCANNERS)
 	{
+		if (false)
 		for (var i in scanners) // die a-gnostics
 		{
 			var test = scanner[i].tree;
@@ -373,7 +382,10 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 		builder._scanners = scanners;
 	}
 	if (no_hope)
+	{
+		console.log(doc.innerHTML);
 		return null;
+	}
 	return builder;
 }
 const excludeable = {
@@ -401,22 +413,8 @@ function cleanup(o) // get rid of null or redundant values (no metrics)
 //const probably_missing = ["source", "truncate"];
 // some totally good users to test (maybe actually because of varying data, but also, LOTS OF DOWNLOADING!):
 // 322ahsiws, ptr__WESLEY
-const user_filter = /^\s*@?([A-Z0-9_]+)\s*$/i;
-const use_param = process.argv.length > 2;
 var gc_interval = 0;
-var user_target = null;
 var test = {}; // collection test
-do {
-	user_target = (use_param ? process.argv[2] : rl.question("Enter username: ")).trim(); // WAIT WHY DOES THIS USE POWERSHELL // GTF-OFF THIS
-	if (user_target === 'i' || user_target === '' || !user_filter.test(user_target))
-	{
-		error("Invalid username, retry.");
-		if (use_param)
-			process.exit(1);
-	}
-	else
-		break;
-} while (true);
 // you may be old but are you this old https://web.archive.org/web/*/https://twitter.com/%23!*
 log("Processing "+user_target);
 if (user_target.startsWith('@'))
@@ -520,6 +518,8 @@ do {
 						log(req);
 				// hmm https://bun.sh/docs/runtime/env#configuring-bun
 				var	doc = parse(await req.text()), status = scrape(doc, property_scanners, id, ['text']);
+				// div[aria-label="Loading…"] ??
+				// need to find a way to skip over the anonymously scraped page captures that got destroyed by javascript
 				if (status === null)
 				{
 					error("Could not get necessary information (status "+id+")");
@@ -528,7 +528,7 @@ do {
 				if (status.hasOwnProperty("op") && status.op.toLowerCase() !== user_target.toLowerCase())
 				{
 					error("Username mismatch: "+status.op+" =/= "+user_target);
-					break;
+					continue;
 				}
 				delete status.op;
 				break;
@@ -630,14 +630,24 @@ do {
 		}
 		cleanup(status);
 		var els = entrylist.length.toString();
-		w('\x1b[35m  ['+i.toString().padStart(els.length)+'/'+els+']\x1b[0m '+
+		w('\x1b[35m  ['+(i+1).toString().padStart(els.length)+'/'+els+']\x1b[0m '+
 			'\x1b[33m'+type.padEnd(4)+' \x1b[36m'+(isNaN(status.date)?'MISSING DATE??':status.date.toISOString())+'\x1b[0m\r');
 		status.format = type;
 		var idstr = id.toJSON();
 		if (test.hasOwnProperty(idstr))
 		{
 			// compare differences between snapshots like stats
-			log(deduce(test[idstr],status,['captime']));
+			w(deduce(test[idstr],status,['captime','capture','_scanners']));
+			var append_url = test[idstr].capture;
+			if (typeof append_url === 'string')
+				append_url = [test[idstr].capture];
+			else {
+				if (append_url.indexOf(status.capture) < 0)
+				{
+					append_url.push(status.capture);
+					status.capture = append_url;
+				}
+			}
 			Object.assign(test[idstr],status);
 		}
 		else
@@ -648,6 +658,7 @@ do {
 			gc_interval = 0;
 			Bun.gc(true); // seriously thinking GC in javascript actually works...
 		}
+		//await sleep(100); // got a 429
 	}
 	break;
 } while (true);

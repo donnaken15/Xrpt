@@ -1,4 +1,4 @@
-# xrpt
+# ![Xrpt](logo300.png)
 
 To install dependencies:
 
