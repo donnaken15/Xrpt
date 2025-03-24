@@ -3,10 +3,8 @@
   "module": "main.js",
   "dependencies": {
     "deep-object-diff": "^1.1.9",
-    "lzma-native": "^8.0.6",
     "mime": "^4.0.4",
-    "node-html-parser": "^7.0.1",
-    "readline-sync": "^1.4.10"
+    "node-html-parser": "^7.0.1"
   },
   "scripts": {
     "start": "bun --smol main.js"

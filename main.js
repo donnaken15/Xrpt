@@ -2,7 +2,6 @@
 'use strict';
 
 import {readFileSync, writeFileSync, mkdirSync} from 'fs';
-import {compress, decompress, CHECK_SHA256} from 'lzma-native';
 import {extname, basename, dirname} from 'path';
 //import {deserialize, serialize} from 'bun:jsc';
 import {sleep, sleepSync} from 'bun'; // $
@@ -11,7 +10,6 @@ import {inspect} from 'util';
 import {parse} from 'node-html-parser'; // one export lol, but 20 dependencies :(
 import {detailedDiff} from 'deep-object-diff';
 import mime from 'mime/lite';
-import rl from 'readline-sync';
 
 const [log, error] = [console.log, console.error];
 const channel = process.stdout, input = process.stdin;
@@ -19,10 +17,12 @@ const w = (...a) => channel.write(...a);
 
 const user_filter = /^\s*@?([A-Z0-9_]+)\s*$/i;
 const use_param = process.argv.length > 2;
-var user_target = null;
+var	user_target = null;
+var	il = require('readline').createInterface({input: input, output: channel, terminal: false}),
+	rl = q=>(new Promise(r=>il.question(q,i=>r(i)))); // THIS IS ALL YOU NEED TO DO!!!!!!!!!!!!!!!!!!
+// CAN'T DO Object.prototype.Has = hasOwnProperty AS IT BREAKS THE HTML PARSER
 do {
-	user_target = (use_param ? process.argv[2] : rl.question("Enter username: ")).trim(); // WAIT WHY DOES THIS USE POWERSHELL // GTF-OFF THIS
-	// IT'S ALSO CPU CONSUMING TO EVEN INITIALIZE, THE DEVELOPER OF THIS PACKAGE SHOULD HAVE THEIR HOUSE SEARCHED!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+	user_target = (use_param ? process.argv[2] : await rl("Enter username: ")).trim();
 	if (user_target === 'i' || user_target === '' || !user_filter.test(user_target))
 	{
 		error("Invalid username, retry.");
@@ -47,7 +47,7 @@ const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !"#$%
 BigInt.prototype.toJSON = function() {
 	var _ = '', val = this, rdx = BigInt(bc.length);
 	do { _ = bc[parseInt(val % rdx)] + _; } while (val >= rdx, val /= rdx);
-	return 'n' + _;
+	return 'n' + _; // stupid JSON has to store it as \u0001n
 };
 const common_props = [
 	// filter status objects with these keys to find uncaught
@@ -101,7 +101,7 @@ function concat_regex(...rs) // maybe make general toolbox style package with th
 	// too lazy to figure out the flags part myself https://stackoverflow.com/questions/185510
 	return new RegExp(src, flags.split("").sort().join("").replace(/(.)(?=.*\1)/g, ""));
 }
-function deduce(a,b,x=[])
+function deduce(a,b,x=[]) // diff style printing
 {
 	a = {...a};
 	b = {...b};
@@ -126,8 +126,35 @@ function deduce(a,b,x=[])
 		if (Object.keys(diff[s]).length > 0)
 			noDiff = false;
 	});
-	return (noDiff ? '' : Object.keys(style).map(s=>'\n'+Bun.color(style[s].color,'ansi')+
-		style[s].prefix+inspect(JSON.parse(JSON.stringify(diff[s]))/*disgusting*/,100,null)).join('\n')+'\n\x1b[0m');
+	return (noDiff ? '' : ('\n'+Object.keys(style).map(s=>Bun.color(style[s].color,'ansi')+
+		style[s].prefix+inspect(JSON.parse(JSON.stringify(diff[s]))/*disgusting*/,100,null)).join('\n')+'\n\x1b[0m'));
+}
+function mergeSingularity(old_object, new_object, prop, format = (o,p) => o[p])
+{
+	/* original code:
+	if (!Array.isArray(old_capture.stats))
+	{
+		old_capture.stats = [
+			{
+				_time: old_capture.captime,
+				...old_capture.stats
+			}
+		];
+	}
+	old_capture.stats.push({
+		_time: status.captime,
+		...status.stats
+	});
+	delete status.stats; */
+	// i don't know what i was writing here, saying this before i even test it
+	// nearly winged it one try except for 2-3 easy-fixable code typos
+	if (!old_object.hasOwnProperty(prop) || !new_object.hasOwnProperty(prop))
+		return;
+	if (!Array.isArray(old_object[prop]))
+		old_object[prop] = [format(old_object,prop)];
+	old_object[prop].push(format(new_object,prop));
+	delete new_object[prop];
+	//w(deduce(old_capture,status));
 }
 const datefmt = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/;
 const capture_url = concat_regex(/^https?:\/{2,3}web\.archive\.org\/web\//,datefmt,/((i[mf]|oe)_)?\/(https?:\/\/.+)/);
@@ -136,6 +163,10 @@ const placebo = p => p;
 const selector_bases = {
 	bs4_tweet: 'div.tweet.permalink-tweet',
 	bs4_stats: 'div.tweet-stats-container>ul.stats>li.js-stat-%1>a', // lol
+	bs4_stat_sel: name => ({
+		select: format(selector_bases.bs4_stats, name),
+		value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
+	}),
 	canon_url: ['html','head'].map(s=>s+'>link[rel="canonical"]').join(','),
 	starts_breaking: 'div[itemprop="hasPart"]',
 	match_id: 'meta[itemprop="identifier"][content="%i"]', // HACKY AND STUPID!!!!!
@@ -154,12 +185,11 @@ const node_props = [
 	"textContent",
 	"innerHTML"
 ];
-const quoted = /^["“].+["”]$/;
 function dequote(text)
 {
-	if (quoted.test(text))
+	if (/^["“].+["”]$/.test(text))
 	{
-		log('quoted')
+		log('quoted');
 		text = text.slice(1,-1);
 	}
 	return text;
@@ -171,7 +201,7 @@ const property_scanners = {
 		tree: [
 			{ // from top to down, most expected and rawest form of property to most unusual if upper forms are missing
 				select: [selector_bases.bs4_tweet, "p.tweet-text"],
-				value: "textContent" // get from attribute or text in node
+				value: "innerText" // get from attribute or text in node
 				// ^ string as key or call function on object (o)=>(o.getAttribute(...))
 				// if failed to find, don't store it :(
 			},
@@ -186,11 +216,19 @@ const property_scanners = {
 			},
 		]
 	},
+	quoting: {
+		tree: [
+			{
+				select: [selector_bases.bs4_tweet, "div.QuoteTweet", "div.QuoteTweet-container", "QuoteTweet-innerContainer"],
+				value: 'data-item-id'
+			},
+		]
+	},
 	op: {
 		tree: [
 			{
 				select: selector_bases.bs4_tweet,
-				value: o=>o.getAttribute('data-screen-name')
+				value: 'data-screen-name'
 			},
 			selector_bases.hate_this_site(placebo, 'div[itemprop="citation"]', 'meta[itemprop="additionalName"]'), // from retweets
 			selector_bases.hate_this_site(placebo, 'div[itemprop="author"]', 'meta[itemprop="additionalName"]'),
@@ -200,7 +238,7 @@ const property_scanners = {
 		tree: [
 			{
 				select: selector_bases.bs4_tweet,
-				value: o=>o.getAttribute('data-tweet-id')
+				value: 'data-tweet-id'
 			},
 			selector_bases.hate_this_site(BigInt, 'meta[itemprop="identifier"]'),
 		]
@@ -217,20 +255,13 @@ const property_scanners = {
 	},
 	"stats.likes": {
 		tree: [
-			{
-				select: format(selector_bases.bs4_stats, "favorites"),
-				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
-				// ^ to reduce this, make list of keys to detect if wanted value is a property or an attribute
-			},
+			selector_bases.bs4_stat_sel('favorites'),
 			selector_bases.statz_2022('Likes'),
 		]
 	},
 	"stats.rts": {
 		tree: [
-			{
-				select: format(selector_bases.bs4_stats, "retweets"),
-				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
-			},
+			selector_bases.bs4_stat_sel('retweets'),
 			selector_bases.statz_2022('Retweets'),
 		]
 	},
@@ -261,7 +292,7 @@ const property_scanners = {
 	},
 	captime: {
 		tree: [
-			{ // need to get this some way and not have to rely on the toolbar code
+			{ // need to get this some way and not have to rely on the inserted wb toolbar
 				select: selector_bases.canon_url,
 				value: o=>{
 					var link = o.getAttribute('href'), caps = capture_url.exec(link);
@@ -284,7 +315,7 @@ const property_scanners = {
 			// (text can't be grabbed at that point anyway, screw javascript, as i write in javascript)
 			{
 				select: selector_bases.canon_url,
-				value: o=>o.getAttribute('href')
+				value: 'href'
 			},
 		]
 	},
@@ -311,9 +342,7 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 			{
 				qs = q.tree[i].select;
 				var top = doc.querySelectorAll(
-					Array.isArray(qs)?
-					qs[0].replaceAll('%i',id.toString()):
-					qs.replaceAll('%i',id.toString())
+					Array.isArray(qs)?qs[0].replaceAll('%i',id.toString()):qs.replaceAll('%i',id.toString())
 				);
 				var hasnt = true;
 				for (var j = 0; j < top.length; j++)
@@ -334,14 +363,20 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 			//log();
 			found = true;
 			acc = q.tree[i].value;
+			if (typeof acc === 'string')
+			{
+				if (!node_props.includes(acc))
+				{
+					var attr = acc; // ugh
+					acc = o=>o.getAttribute(attr);
+				}
+			}
 			worked = i;
 			break;
 		}
 		var desc = builder;
 		if (!found && bail_if_missing.includes(key))
-		{
 			no_hope = true;
-		}
 		if (!q.important && !found)
 			continue;
 		key.split('.').forEach((k,x,c)=>{
@@ -361,8 +396,8 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 						content = content.trim();
 					desc[k] = content;
 				} catch(e) {
-					console.error(e);
-					console.error(acc);
+					error(e);
+					error(q.tree[worked]);
 				}
 			}
 		});
@@ -383,7 +418,7 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 	}
 	if (no_hope)
 	{
-		console.log(doc.innerHTML);
+		//log(doc.innerHTML);
 		return null;
 	}
 	return builder;
@@ -452,6 +487,7 @@ const host = "https://web.archive.org/";
 const ns = host+"web/";
 // also scrape main page
 const api_url = (endp,params,filter=[]) => (host+escape(endp)+'?'+q(params)+(filter.map(s=>'&filter='+escape(s))));
+// should do archive.ph too, if even viable to automatically grab stuff from
 do {
 	var entrylist = null;
 	log("Loading "+user_target+"/status/*");
@@ -464,6 +500,11 @@ do {
 	var req = await fetch(api_url("cdx/search/xd", { // showResumeKey for paginating, but i don't care to implement that right now
 		output: "json", url: "twitter.com/"+user_target+"/status/", matchType: "prefix", fl: best_fields.toString()
 	}, [ _2XX_only ]));
+	if (!req.ok)
+	{
+		error('Failed request (status '+id+'): '+req.status+' '+req.statusText+'');
+		continue;
+	}
 	entrylist = await req.json();
 	assert(entrylist, "Entry list not valid.");
 	if (entrylist.length < 1)
@@ -479,8 +520,8 @@ do {
 	
 	for (var i = 0; i < entrylist.length; i++)
 	{
-		var	cc = entrylist[i].uniqcount, req,
-			cap = ns+"0if_/"+entrylist[i].original, ct =
+		var	cc = entrylist[i].uniqcount, req, /* forgot to apply timestamp value to the capture url, uhhhh */
+			cap = ns+entrylist[i].timestamp+"if_/"+entrylist[i].original, ct =
 			req.headers.get("x-archive-orig-last-modified") ??
 			req.headers.get("x-archive-orig-date") ??
 			req.headers.get("memento-datetime");
@@ -520,7 +561,7 @@ do {
 				var	doc = parse(await req.text()), status = scrape(doc, property_scanners, id, ['text']);
 				// div[aria-label="Loading…"] ??
 				// need to find a way to skip over the anonymously scraped page captures that got destroyed by javascript
-				if (status === null)
+				if (status === null || (status.hasOwnProperty('text') && status.text === ''))
 				{
 					error("Could not get necessary information (status "+id+")");
 					continue;
@@ -630,25 +671,34 @@ do {
 		}
 		cleanup(status);
 		var els = entrylist.length.toString();
+
 		w('\x1b[35m  ['+(i+1).toString().padStart(els.length)+'/'+els+']\x1b[0m '+
 			'\x1b[33m'+type.padEnd(4)+' \x1b[36m'+(isNaN(status.date)?'MISSING DATE??':status.date.toISOString())+'\x1b[0m\r');
 		status.format = type;
 		var idstr = id.toJSON();
 		if (test.hasOwnProperty(idstr))
 		{
-			// compare differences between snapshots like stats
-			w(deduce(test[idstr],status,['captime','capture','_scanners']));
-			var append_url = test[idstr].capture;
-			if (typeof append_url === 'string')
-				append_url = [test[idstr].capture];
-			else {
-				if (append_url.indexOf(status.capture) < 0)
-				{
-					append_url.push(status.capture);
-					status.capture = append_url;
-				}
-			}
-			Object.assign(test[idstr],status);
+			// compare different values between snapshots like stats
+			var old_capture = test[idstr];
+			log('got duplicate ('+id+' '+new Date(ct)+')');
+			w(deduce(old_capture,status,['captime','capture','_scanners']));
+			var d = detailedDiff(old_capture,status);
+			/// turn normally single standing property in an object into an array if checked
+			/// with another object that also has a same singular property but different value
+			d = { ...(d.added??{}), ...(d.updated??{}) };
+			['stats', '_scanners'].forEach(k=>{
+				//log('old:');
+				//log(old_capture);
+				if (!d.hasOwnProperty(k)) return;
+				mergeSingularity(old_capture, d, k, (o,p) => ({_time: o.captime, _cap: o.capture, ...o[p]}));
+				//log('changed:');
+				//log(old_capture);
+			});
+			['capture','captime'].forEach(k=>{
+				if (!d.hasOwnProperty(k)) return;
+				mergeSingularity(old_capture, d, k);
+			});
+			Object.assign(old_capture,status);
 		}
 		else
 			test[idstr] = status;
