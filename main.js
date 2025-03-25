@@ -10,6 +10,7 @@ import {inspect} from 'util';
 import {parse} from 'node-html-parser'; // one export lol, but 20 dependencies :(
 import {detailedDiff} from 'deep-object-diff';
 import mime from 'mime/lite';
+import {'createInterface' as cRL} from 'readline';
 
 const [log, error] = [console.log, console.error];
 const channel = process.stdout, input = process.stdin;
@@ -17,9 +18,11 @@ const w = (...a) => channel.write(...a);
 
 const user_filter = /^\s*@?([A-Z0-9_]+)\s*$/i;
 const use_param = process.argv.length > 2;
-var	user_target = null;
-var	il = require('readline').createInterface({input: input, output: channel, terminal: false}),
-	rl = q=>(new Promise(r=>il.question(q,i=>r(i)))); // THIS IS ALL YOU NEED TO DO!!!!!!!!!!!!!!!!!!
+var user_target = null;
+var rl = q=>(new Promise(r=>{ // THIS IS ALL YOU NEED TO DO!!!!!!!!!!!!!!!!!!
+	var il = cRL({input: input, output: channel, terminal: false});
+	il.question(q,i=>{r(i);il.close();});
+}));
 // CAN'T DO Object.prototype.Has = hasOwnProperty AS IT BREAKS THE HTML PARSER
 do {
 	user_target = (use_param ? process.argv[2] : await rl("Enter username: ")).trim();
@@ -49,6 +52,7 @@ BigInt.prototype.toJSON = function() {
 	do { _ = bc[parseInt(val % rdx)] + _; } while (val >= rdx, val /= rdx);
 	return 'n' + _; // stupid JSON has to store it as \u0001n
 };
+Date.prototype.toString = Date.prototype.toLocaleString;
 const common_props = [
 	// filter status objects with these keys to find uncaught
 	// properties in other tweets or that i have yet to support
@@ -129,6 +133,9 @@ function deduce(a,b,x=[]) // diff style printing
 	return (noDiff ? '' : ('\n'+Object.keys(style).map(s=>Bun.color(style[s].color,'ansi')+
 		style[s].prefix+inspect(JSON.parse(JSON.stringify(diff[s]))/*disgusting*/,100,null)).join('\n')+'\n\x1b[0m'));
 }
+/// turn normally single standing property in an object into an array if checked
+/// with another object that also has a same singular property but different value
+/// and merge both objects' values into the array
 function mergeSingularity(old_object, new_object, prop, format = (o,p) => o[p])
 {
 	/* original code:
@@ -154,11 +161,18 @@ function mergeSingularity(old_object, new_object, prop, format = (o,p) => o[p])
 		old_object[prop] = [format(old_object,prop)];
 	old_object[prop].push(format(new_object,prop));
 	delete new_object[prop];
-	//w(deduce(old_capture,status));
 }
-const datefmt = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/;
-const capture_url = concat_regex(/^https?:\/{2,3}web\.archive\.org\/web\//,datefmt,/((i[mf]|oe)_)?\/(https?:\/\/.+)/);
-const status_filter = /^https?:\/{2}\/*(www\.)?twitter\.+com\/+(%23!)?[A-Z0-9_]+\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i;
+function wbts(d8)
+{
+	return [
+		1900+d8.getYear(), d8.getMonth()+1, ...(['Date','Hours','Minutes','Seconds'].map(s=>d8['get'+s]()))
+	].map(s=>s.toString().padStart(2,'0')).join('');
+}
+const datefmt = concat_regex(/^(\d{4})/,...(new Array(5).fill(/(\d{2})/)),/$/);
+const http_proto = /^(https?:\/{2}\/*)(www\.)?/;
+const capture_url = concat_regex(http_proto,/web\.archive\.org\/web\//,datefmt,/((i[mf]|oe)_)?\//,http_proto);
+const status_filter = concat_regex(http_proto,/twitter\.+com\/+(%23!)?[A-Z0-9_]+\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i);
+const excks = concat_regex(capture_url,/x\.com/);
 const placebo = p => p;
 const selector_bases = {
 	bs4_tweet: 'div.tweet.permalink-tweet',
@@ -171,7 +185,7 @@ const selector_bases = {
 	starts_breaking: 'div[itemprop="hasPart"]',
 	match_id: 'meta[itemprop="identifier"][content="%i"]', // HACKY AND STUPID!!!!!
 	statz_2022: p => ({
-		select: [selector_bases.starts_breaking, 'div[itemprop="interactionStatistic"]', 'meta[itemprop="name"][content="'+p+'"]'],
+		select: [selector_bases.starts_breaking, '>div[itemprop="interactionStatistic"]', 'meta[itemprop="name"][content="'+p+'"]'],
 		has: selector_bases.match_id,
 		value: o=>parseInt(o.parentNode.querySelector('meta[itemprop="userInteractionCount"]').getAttribute('content'))
 	}),
@@ -321,6 +335,7 @@ const property_scanners = {
 	},
 }
 var LOG_SCANNERS = Bun.env.LOG_SCANNERS==='1';
+var LOG_HTML_RES = Bun.env.LOG_HTML_RES==='1';
 function scrape(doc, scanner, id, bail_if_missing=[])
 {
 	var builder = {};
@@ -521,10 +536,10 @@ do {
 	for (var i = 0; i < entrylist.length; i++)
 	{
 		var	cc = entrylist[i].uniqcount, req, /* forgot to apply timestamp value to the capture url, uhhhh */
-			cap = ns+entrylist[i].timestamp+"if_/"+entrylist[i].original, ct =
+			cap = ns+wbts(entrylist[i].timestamp)+"if_/"+entrylist[i].original, ct = new Date(
 			req.headers.get("x-archive-orig-last-modified") ??
 			req.headers.get("x-archive-orig-date") ??
-			req.headers.get("memento-datetime");
+			req.headers.get("memento-datetime"));
 		try {
 			req = await fetch(cap);
 		} catch(why) {
@@ -540,6 +555,8 @@ do {
 		if (!req.ok)
 		{
 			error('Failed request (status '+id+'): '+req.status+' '+req.statusText+'');
+			if (LOG_HTML_RES && /^html?$/i.test(type))
+				log(req);
 			continue;
 		}
 		// in a case of scraping multiple accounts,
@@ -554,16 +571,16 @@ do {
 			case 'html':
 				//log(status);
 				//w("\ngot html: "+entrylist[i].original);
-				if (Bun.env.LOG_HTML_RES==='1')
-					if (!req.ok)
-						log(req);
 				// hmm https://bun.sh/docs/runtime/env#configuring-bun
 				var	doc = parse(await req.text()), status = scrape(doc, property_scanners, id, ['text']);
 				// div[aria-label="Loading…"] ??
 				// need to find a way to skip over the anonymously scraped page captures that got destroyed by javascript
 				if (status === null || (status.hasOwnProperty('text') && status.text === ''))
 				{
-					error("Could not get necessary information (status "+id+")");
+					if (excks.test(req.url))
+						error('\x1b[91mX.COM REDIRECT, CAN\'T USE!!! ('+wbts(ct)+'/'+id+')\x1b[0m');
+					else
+						error("Could not get necessary information (status "+id+")");
 					continue;
 				}
 				if (status.hasOwnProperty("op") && status.op.toLowerCase() !== user_target.toLowerCase())
@@ -632,7 +649,7 @@ do {
 					coords: res.coordinates ?? null,
 					place: res.place ?? null,
 					lang: res.lang ?? null,
-					captime: new Date(ct),
+					captime: ct,
 					canreply: res.reply_settings ?? null,
 					maybesens: res.possibly_sensitive ?? null,
 					edits: (res.edit_history_tweet_ids ?? [null]).slice(1) // guessing goes from oldest to newest
@@ -680,11 +697,9 @@ do {
 		{
 			// compare different values between snapshots like stats
 			var old_capture = test[idstr];
-			log('got duplicate ('+id+' '+new Date(ct)+')');
+			log('got duplicate ('+wbts(ct)+'/'+id+')');
 			w(deduce(old_capture,status,['captime','capture','_scanners']));
 			var d = detailedDiff(old_capture,status);
-			/// turn normally single standing property in an object into an array if checked
-			/// with another object that also has a same singular property but different value
 			d = { ...(d.added??{}), ...(d.updated??{}) };
 			['stats', '_scanners'].forEach(k=>{
 				//log('old:');
