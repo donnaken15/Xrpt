@@ -1,13 +1,19 @@
 {
-  "name": "xrpt",
-  "module": "main.js",
-  "dependencies": {
-    "deep-object-diff": "^1.1.9",
-    "mime": "^4.0.4",
-    "node-html-parser": "^7.0.1"
-  },
-  "scripts": {
-    "start": "bun --smol main.js"
-  },
-  "type": "commonjs"
+	"name": "xrpt",
+	"description": "Mass download archived tweets",
+	"keywords": ["twitter", "x", "archive"],
+	"main": "main.js",
+	"dependencies": {
+		"deep-object-diff": "^1.1.9",
+		"mime-lite": "^1.0.3",
+		"node-html-parser": "^7.0.1"
+	},
+	"bugs": {
+		"url": "https://github.com/donnaken15/Xrpt/issues",
+		"email": "wesley@gmx.it"
+	},
+	"scripts": {
+		"start": "bun run --smol ."
+	},
+	"type": "commonjs"
 }

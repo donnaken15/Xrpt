@@ -8,8 +8,9 @@ import {'stringify' as q} from 'querystring';
 import {inspect} from 'util';
 import {parse} from 'node-html-parser'; // one export lol, but 20 dependencies :(
 import {diff, detailedDiff} from 'deep-object-diff';
-import mime from 'mime/lite';
+import mime from 'mime-lite';
 import {'createInterface' as cRL} from 'readline';
+import {'unescape' as unesc} from 'he';
 
 const [log, error] = [console.log, console.error];
 const channel = process.stdout, input = process.stdin;
@@ -122,8 +123,8 @@ const selector_bases = {
 	starts_breaking: 'div[itemprop="hasPart"]',
 	match_id: 'meta[itemprop="identifier"][content="%i"]', // HACKY AND STUPID!!!!!
 	statz_2022: p=>({
-		select: [selector_bases.starts_breaking, '>div[itemprop="interactionStatistic"]', 'meta[itemprop="name"][content="'+p+'"]'],
-		has: selector_bases.match_id,
+		select: [selector_bases.starts_breaking, 'div[itemprop="interactionStatistic"]', 'meta[itemprop="name"][content="'+p+'"]'],
+		has: selector_bases.match_id, direct: true,
 		value: o=>parseInt(o.parentNode.querySelector('meta[itemprop="userInteractionCount"]').getAttribute('content'))
 	}),
 	hate_this_site: (proc=placebo, ...p) => ({
@@ -134,6 +135,7 @@ const selector_bases = {
 	hate_wm: o=>(o._wm_href!==undefined?o._wm_href:o.getAttribute('href'))
 };
 // for 2015 timeline: [...document.querySelectorAll('#timeline #stream-items-id .tweet.original-tweet')].map(e=>e.getAttribute('data-tweet-id'))
+// should've also been doing same-user replies because they could also not be captured as permalinks
 const node_props = [
 	"textContent",
 	"innerHTML",
@@ -309,7 +311,7 @@ function scrape(doc, scanner, id, bail_if_missing=[])
 						hasnt = false;
 						sel = top[j];
 						if (Array.isArray(qs))
-							sel = sel.querySelector(qs.slice(1).map(s=>s.replaceAll('%i',id.toString())).join(' '));
+							sel = sel.querySelector((q.tree[i].direct?':scope>':'')+qs.slice(1).map(s=>s.replaceAll('%i',id.toString())).join(' '));
 						break;
 					}
 				if (hasnt || sel === null)
@@ -437,7 +439,7 @@ function mergeSingularity(old_object, new_object, prop, format = (o,p) => o[p])
 	if (!Array.isArray(old_object[prop]))
 		old_object[prop] = [format(old_object,prop)];
 	old_object[prop].push(format(new_object,prop));
-	delete new_object[prop];
+	delete new_object[prop]; // ffs*
 }
 function wbts(d8)
 {
@@ -494,7 +496,10 @@ function csvf2json(_) {
 					val = (val === '-') ? null : parseInt(val);
 					break;
 				case 'date':
-					val = new Date(...datefmt.exec(val).slice(1));
+					val = new Date(...datefmt.exec(val).slice(1).map((x,i)=>{
+						if (i===1) x--; // STUPID!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+						return x;
+					}));
 					break;
 			}
 			o[col] = val;
@@ -503,14 +508,17 @@ function csvf2json(_) {
 	});
 }
 const best_fields = ["original","mimetype","statuscode","timestamp"];
-const _2XX_only = "!statuscode:"+(/[45]..|301/.source);
+const no_errors = /[45]..|30[12]/;
+const _2XX_only = "!statuscode:"+(no_errors.source); // REDIRS MAKING ME SCHIZOPHRENIC, BUT SOMEHOW PARSED AS BROKEN PAGES
 // ^ filter this common stuff because i then wonder what other specific codes get saved and in what scenarios
 const host = "https://web.archive.org/";
 const ns = host+"web/";
-// also scrape main page
-const api_url = (endp,params,filter=[]) => (host+escape(endp)+'?'+q(params)+(filter.map(s=>'&filter='+escape(s))));
+// also scrape profile timeline
+const api_url = (endp,params,filter=[]) => (host+escape(endp)+'?'+q(params)+(filter.map(s=>'&filter='+s.replaceAll('&','%26')).join('')));
 // should do archive.ph too, if even viable to automatically grab stuff from
 // and nitter (the only contribution graf has ever brought to the interwebs is having a continuously working instance)
+// new TODO: make array of archive hosts and how to parse them (+url search) to get to the core data required, because i aint rewriting jack
+// and i don't want to deal with javascript from advanced web replays (like archive.ph or GA) to load freaking plain text
 do {
 	var entrylist = null;
 	log("Loading "+user_target+"/status/*");
@@ -518,7 +526,8 @@ do {
 	// https://web.archive.org/cdx/search/xd?output=json&fl=mimetype,statuscode,timestamp&filter=!statuscode:[45]..|301|-&url=http://twitter.com/pewdiepie/status/368867039495979009
 	// https://web.archive.org/cdx/search/xd?output=json&matchType=prefix&fl=original,mimetype,statuscode,timestamp&filter=!statuscode:[45]..|301|-&matchType=prefix&url=http://twitter.com/322ahsiws/status/
 	// ^ HIDDEN IN PLAIN SIGHT!!
-	// http://docs.oracle.com/javase/6/docs/api/java/util/regex/Pattern.html // google suggests that syntax doesn't change much besides stuff involving ^$
+	// http://docs.oracle.com/javase/6/docs/api/java/util/regex/Pattern.html
+	// google suggests that syntax doesn't change much besides stuff involving ^$
 	// gzip setting is not working
 	var req = await fetch(api_url("cdx/search/xd", { // showResumeKey for paginating, but i don't care to implement that right now
 		output: "json", url: "twitter.com/"+user_target+"/status/", matchType: "prefix", fl: best_fields.toString()
@@ -537,20 +546,26 @@ do {
 	}
 	log("Number of captures got: "+(entrylist.length-1));
 	log("Sorting...");
-	entrylist = csvf2json(entrylist).filter(e=>status_filter.test(e.original)).
+	entrylist = csvf2json(entrylist).
+		filter(e=>status_filter.test(e.original)).filter(e=>!no_errors.test(e.statuscode)). // stupid
 		//filter((e,i,a)=>a.findIndex(o=>Object.keys(diff(e,o)).length===0)===i). // getting exact duplicates
-		sort((a,b)=>status_filter.exec(a.original).groups.status-status_filter.exec(b.original).groups.status).
+		sort((a,b)=>{ // why https://stackoverflow.com/a/65435486
+			a=BigInt(status_filter.exec(a.original).groups.status);
+			b=BigInt(status_filter.exec(b.original).groups.status);
+			if (a>b) return 1; else if (a<b) return -1; else return 0;
+		}).
 		sort((a,b)=>a.timestamp.getTime()-b.timestamp.getTime());
 	
 	var els = entrylist.length.toString();
 	for (var i = 0; i < entrylist.length; i++)
 	{
-		var	cc = entrylist[i].uniqcount, req, /* forgot to apply timestamp value to the capture url, uhhhh */
-			cap = ns+wbts(entrylist[i].timestamp)+"if_/"+entrylist[i].original, ct = new Date(
-			req.headers.get("x-archive-orig-last-modified") ??
-			req.headers.get("x-archive-orig-date") ??
-			req.headers.get("memento-datetime"));
-		var teststr = '('+wbts(entrylist[i].timestamp)+'/'+id+')';
+		var	req, /* forgot to apply timestamp value to the capture url, uhhhh */
+			cap = ns+wbts(entrylist[i].timestamp)+"if_/"+entrylist[i].original,
+			ct = new Date(
+				req.headers.get("x-archive-orig-last-modified") ??
+				req.headers.get("x-archive-orig-date") ??
+				req.headers.get("memento-datetime")
+			);
 		try {
 			req = await fetch(cap);
 		} catch(why) {
@@ -560,6 +575,7 @@ do {
 		}
 		var type = mime.getExtension(req.headers.get('content-type'));
 		var id = BigInt(status_filter.exec(entrylist[i].original).groups.status);
+		var teststr = '('+wbts(entrylist[i].timestamp)+'/'+id+')';
 		// 2024-01-01T00:00:00.000Z
 		var status = null;
 		
@@ -570,9 +586,7 @@ do {
 				log(req);
 			continue;
 		}
-		// in a case of scraping multiple accounts,
-		// if got two handles of the same account,
-		// should probably merge into one array
+		// in a case of scraping multiple accounts, if got two handles of the same account, should probably merge into one array
 		
 		//log(id.toString(36) + ' ' + type);
 		w('\r'+' '.repeat(58)+"Status: "+id+" ("+id.toJSON()+")\r");
@@ -583,7 +597,9 @@ do {
 				//log(status);
 				//w("\ngot html: "+entrylist[i].original);
 				// hmm https://bun.sh/docs/runtime/env#configuring-bun
-				var	doc = parse(await req.text()), status = scrape(doc, property_scanners, id, ['text']);
+				var doc = parse(await req.text());
+				doc.querySelectorAll('.u-hidden').forEach(e=>e.remove());
+				var status = scrape(doc, property_scanners, id, ['text']);
 				// need to find a way to skip over the anonymously scraped page captures
 				// that got destroyed by javascript on the twitter domain
 				if (status === null || (status.hasOwnProperty('text') && status.text === ''))
@@ -609,11 +625,8 @@ do {
 			case 'json':
 				var res = await req.json();
 				var op = null;
-				// skip if not actually by this user because
-				// somehow it redirects to others' tweets,
-				// and if id doesn't match, same with HTML......
-				// or if it's because they retweeted it..?
-				// seeing names that were mutual to an account sometimes
+				// skip if not actually by this user because somehow it redirects to others' tweets and if id doesn't match, same with HTML......
+				// or if it's because they retweeted it..? seeing names that were mutual to an account a lot
 				var extradata = null;
 				if (res.hasOwnProperty('data')) // wtf is this https://web.archive.org/web/20221210111551/https://twitter.com/ptr__WESLEY/status/1601536165697310720
 				{
@@ -642,16 +655,13 @@ do {
 				// catch
 				//log(res);
 				status = {
-					id: BigInt(res.id_str),
+					id: BigInt(res.id_str).toJSON(),
 					//date: new Date(res.created_at),
 					date: new Date(res.timestamp_ms === undefined ? res.created_at : parseInt(res.timestamp_ms)),
 					text: res.text,
 					src: res.source,
-					trunc: res.truncated,
 					capture: req.url,
-					replyto:
-						res.in_reply_to_status_id_str === null ?
-							null : BigInt(res.in_reply_to_status_id_str),
+					replyto: res.in_reply_to_status_id_str === null ? null : BigInt(res.in_reply_to_status_id_str),
 					stats: {
 						likes: res.favorite_count ?? res.like_count,
 						rts: res.retweet_count,
@@ -665,7 +675,8 @@ do {
 					coords: res.coordinates ?? null,
 					place: res.place ?? null,
 					lang: res.lang ?? null,
-					captime: ct,
+					trunc: res.truncated,
+					captime: entrylist[i].timestamp, // ..........
 					canreply: res.reply_settings ?? null,
 					maybesens: res.possibly_sensitive ?? null,
 					edits: (res.edit_history_tweet_ids ?? [null]).slice(1) // guessing goes from oldest to newest
@@ -702,6 +713,7 @@ do {
 				error("unknown type from status "+id+": "+type);
 				continue;
 		}
+		status.text = unesc(status.text);
 		cleanup(status);
 
 		w('\x1b[35m  ['+(i+1).toString().padStart(els.length)+'/'+els+']\x1b[0m '+
@@ -717,20 +729,19 @@ do {
 			var d = detailedDiff(old_capture,status);
 			d = { ...(d.added??{}), ...(d.updated??{}) };
 			['stats', '_scanners'].forEach(k=>{
-				//log('old:');
-				//log(old_capture);
 				if (!d.hasOwnProperty(k)) return;
-				mergeSingularity(old_capture, d, k, (o,p) => ({_time: o.captime, _cap: o.capture, ...o[p]}));
-				//log('changed:');
-				//log(old_capture);
+				mergeSingularity(old_capture, d, k, (o,p) => ({_time: o.captime, /*_cap: o.capture,*/ ...o[p]}));
+				delete status[k]; // *
 			});
 			['format'].forEach(k=>{
 				if (!d.hasOwnProperty(k)) return;
 				mergeSingularity(old_capture, d, k, (o,p) => [o.captime, o[p]]);
+				delete status[k]; // *
 			});
 			['capture','captime'].forEach(k=>{
 				if (!d.hasOwnProperty(k)) return;
 				mergeSingularity(old_capture, d, k);
+				delete status[k]; // *
 			});
 			Object.assign(old_capture,status);
 		}
@@ -742,7 +753,7 @@ do {
 			gc_interval = 0;
 			Bun.gc(true); // seriously thinking GC in javascript actually works...
 		}
-		//await sleep(100); // got a 429
+		//await sleep(100); // got a 429, or that was a false alarm and how the page was actually saved.....
 	}
 	break;
 } while (true);
