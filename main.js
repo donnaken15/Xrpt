@@ -4,17 +4,16 @@ import {readFileSync, writeFileSync, mkdirSync} from 'fs';
 import {extname, basename, dirname} from 'path';
 import {sleep, sleepSync} from 'bun'; // $
 import {'stringify' as q} from 'querystring';
-import {inspect} from 'util';
 import {parse} from 'node-html-parser'; // one export lol, but 20 dependencies :(
-import {diff, detailedDiff} from 'deep-object-diff';
-import {getExtension} from 'mime-lite';
-import {'createInterface' as cRL} from 'readline';
 import {'unescape' as unesc} from 'he';
+import {getExtension} from 'mime-lite';
+import {inspect} from 'util';
+import {diff, detailedDiff} from 'deep-object-diff';
+import {'createInterface' as cRL} from 'readline';
 
 const [log, error] = [console.log, console.error];
-const channel = process.stdout, input = process.stdin;
+const [channel, input] = [process.stdout, process.stdin];
 const w = (...a) => channel.write(...a);
-
 const user_filter = /^\s*@?([A-Z0-9_]+)\s*$/i;
 const use_param = process.argv.length > 2;
 var user_target = null;
@@ -35,551 +34,582 @@ do {
 		break;
 } while (true);
 log("Loading");
-
-const assert = (o,m="Object not valid.") => { // when integrating flow, use import instead
-	if (typeof o === 'undefined' || o === undefined || o === null || o === false)
-		throw m;
-};
+console.time("defines");
 // import {UI, assert, canDraw} from 'flow';
-//																			64								 96
-//																			|								 |
-const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
-//const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz  !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ';
-BigInt.prototype.toJSON = function() {
-	var _ = '', val = this, rdx = BigInt(bc.length);
-	do { _ = bc[parseInt(val % rdx)] + _; } while (val >= rdx, val /= rdx);
-	return 'n' + _; // stupid JSON has to store it as \u0001n
-	// and i don't want to have to intrude on actual usage of other characters
-};
-String.prototype.insert = function(pos,text,erase=0) {
-	return [ this.slice(0,pos), text, this.slice(pos+erase) ].join('');
-};
-Date.prototype.toString = Date.prototype.toLocaleString;
-const common_props = [
-	// filter status objects with these keys to find uncaught
-	// properties in other tweets or that i have yet to support
-	// and would be necessary to include in saved files;
-	// also automatically don't include properties which have no data or are null
-	"id", "id_str", "author_id",
-	"date", "text", "source", "truncated", // what is this
-	"timestamp_ms", // appears invariably
-	"in_reply_to_status_id", "in_reply_to_status_id_str",
-	"in_reply_to_user_id", "in_reply_to_user_id_str",
-	"in_reply_to_screen_name",
-	//"contributors", // what's this, constantly = null
-	"filter_level", // what's this, constantly says "low"
-	"favorite_count", "retweet_count", "like_count", "quote_count", "reply_count", "bookmark_count", "impression_count",
-	"is_quote_status",
-	"geo", "coordinates", "place",
-	"reply_settings",
-	"possibly_sensitive",
-	"edit_history_tweet_ids", "edit_controls",
-	"conversation_id", // thing it's replying to or the tweet itself if not a reply?
-	"created_at",
-	"lang",
-	"public_metrics",
-	"retweeted_status", // if not own user's tweet, change this to just an id maybe?
-	"favorited", "retweeted",
-	//"entities", // hashtags, urls, user_mentions, symbols
-	//"attachments", // keeps showing as blank
-	//"referenced_tweets",
-	//"article", // empty...
-	//"context_annotations", // ??, looks like entities.topics
-	
-	//referenced_tweets: [ { type: 'quoted', id: '1789230252218011788' } ]
-	//referenced_tweets: [ { type: 'replied_to', id: '1789773593053733304' } ]
-];
-var bio_props = [
-	'description',
-	'favourites_count', // "FAVOURITE" EWWWWWWW!!!!!!!!! EWWWWWWWWWWWWWWWWWWWWWW!!!!!!!!!
-	'followers_count',
-	'friends_count', // lol
-	'geo_enabled',
-	'listed_count',
-	'location',
-	'name',
-	'statuses_count',
-	'verified',
-	'url',
-];
-const format = (str, ...params) => str.replace(/(((?!%%)(.)|^)%)([1-9][0-9]*)/g,(...cap)=>cap[2]+params[parseInt(cap[4]-1)]); // couldn't get %0 working, unless i messed something up >:(
-function concat_regex(...rs) // maybe make general toolbox style package with these specific funcs
-{
-	var flags = '';
-	var src = '';
-	rs.forEach((r,i)=>{
-		flags += r.flags;
-		var s = r.source;
-		if (s.startsWith('^') && i > 0) // ONE THING, I
-			s = s.slice(1);
-		if (s.endsWith('$') && i < rs.length-1)
-			s = s.slice(0,-1);
-		src += s;
-	});
-	// inb4 modify source when merging where if case insensitive, change all letters in source to include upper and lower case
-	// too lazy to figure out the flags part myself https://stackoverflow.com/questions/185510
-	return new RegExp(src, flags.split("").sort().join("").replace(/(.)(?=.*\1)/g, ""));
-}
-function make_group(regex, name='', optional=false)
-{
-	return new RegExp("("+(name!==''?('?<'+name.replaceAll(/[<>]/g,'\\$&')+'>'):'')+regex.source+")"+(optional?'?':''), regex.flags);
-}
-// env var: infectious (save tweets not belonging to the target user in the captures), check /i/status in the loop
-//const ci = /(?:)/i; // ...
-
-const common_regex = { // desperate again but also total mess
-	datefmt:		[/^(\d{4})/,...(new Array(5).fill(/(\d{2})/)),/$/],
-	http_proto:		[/^(https?:\/{2}\/*)(www\.)?/i],
-	archive_domain:	[/web\.archive\.org\/web\//i],
-	t_co:			['http_proto',/t\.co\/[A-Za-z0-9]/i],
-	capture_url:	['http_proto','archive_domain','datefmt',/((i[mf]|oe)_)?\//],
-	profile_url:	['http_proto',/twitter\.+com\/+(%23!)?[A-Z0-9_]+/i],
-	status_filter:	['profile_url',/\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i],
-	excks:			['capture_url','http_proto',/x\.com/i],
-};
-common_regex.original_url = [make_group(common_regex.capture_url,'capture',true),/(?<target>.+)$/i];
-for (var r in common_regex)
-{
-	common_regex[r] = concat_regex(...(
-		Array.isArray(common_regex[r]) ? common_regex[r].map(s=>typeof s==='string'?common_regex[s]:s) : [common_regex[r]]
-	));
+function map(c=(v,k,o)=>v,_this) {
+	if (typeof _this === 'undefined')
+		_this = this;
+	var _new = {..._this};
+	Object.keys(_new).forEach(k=>_new[k]=c(_new[k],k,_new));
+	return _new;
 }
 const placebo = p => p;
-const selector_bases = {
-	bs4_tweet: 'div.tweet[data-tweet-id="%i"]', // .permalink-tweet
-	bs4_stats: 'div.tweet-stats-container>ul.stats>li.js-stat-%1>a', // lol
-	bs4_stat_sel: name=>({
-		select: format(selector_bases.bs4_stats, name),
-		value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
-	}),
-	canon_url: ['html','head'].map(s=>s+'>link[rel="canonical"]').join(','),
-	starts_breaking: 'div[itemprop="hasPart"]',
-	match_id: 'meta[itemprop="identifier"][content="%i"]', // HACKY AND STUPID!!!!!
-	statz_2022: p=>({
-		select: [selector_bases.starts_breaking, 'div[itemprop="interactionStatistic"]', 'meta[itemprop="name"][content="'+p+'"]'],
-		has: selector_bases.match_id, direct: true,
-		value: o=>parseInt(o.parentNode.querySelector('meta[itemprop="userInteractionCount"]').getAttribute('content'))
-	}),
-	hate_this_site: (proc=placebo, ...p) => ({
-		select: [selector_bases.starts_breaking, ...p],
-		has: selector_bases.match_id,
-		value: o=>proc(o.getAttribute('content'))
-	}),
-	hate_wm: o=>(o._wm_href!==undefined?o._wm_href:o.getAttribute('href'))
-};
-// for 2015 timeline: Array.from(document.querySelectorAll('#timeline #stream-items-id .tweet.original-tweet')).map(e=>e.getAttribute('data-tweet-id'))
-// should've also been doing same-user replies because they could also not be captured as permalinks
-const node_props = [
-	"textContent",
-	"innerHTML",
-	"innerText",
-];
-function dequote(text)
-{
-	if (/^["“].+["”]$/.test(text))
-	{
-		log('quoted');
-		text = text.slice(1,-1);
-	}
-	return text;
-}
-const property_scanners = {
-	// covering captures pre-client-side-javascript-destruction
-	text: {
-		important: true,
-		tree: [
-			{ // from top to down, most expected and rawest form of property to most unusual if upper forms are missing
-				select: [selector_bases.bs4_tweet, "p.tweet-text"],
-				value: "innerText" // get from attribute or text in node
-				// ^ string as key or call function on object (o)=>(o.getAttribute(...))
-				// if failed to find, don't store it :(
+const format = (str, ...params) => String(str).replace(/(((?!%%)(.)|^)%)([1-9][0-9]*)/g,(...cap)=>cap[2]+params[parseInt(cap[4]-1)]);
+// couldn't get %0 working, unless i messed something up >:(
+var loading = (Promise.all([
+	(async()=>{
+		const BIGINT_MARKER = 'n';
+		//																			64								 96
+		//																			|								 |
+		const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
+		//const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz  !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ';
+		BigInt.prototype.toJSON = function() {
+			var _ = '', val = this, rdx = BigInt(bc.length);
+			do { _ = bc[parseInt(val % rdx)] + _; } while (val >= rdx, val /= rdx);
+			return BIGINT_MARKER + _; // stupid JSON has to store it as \u0001n
+			// and i don't want to have to intrude on actual usage of other characters
+		};
+		String.prototype.insert = function(pos,text,erase=0) {
+			return [ this.slice(0,pos), text, this.slice(pos+erase) ].join('');
+		};
+		Date.prototype.toString = Date.prototype.toLocaleString;
+		return {
+			assert: (o,m="Object not valid.") => { // when integrating flow, use import instead
+				if (typeof o === 'undefined' || o === undefined || o === null || o === false)
+					throw m;
 			},
-			{
-				select: [selector_bases.starts_breaking, 'div[data-testid="tweetText"]>span'],
-				has: selector_bases.match_id, // HACKY AND STUPID!!!!!
-				value: "textContent"
-			},
-			{
-				select: 'meta[property="og:description"]', // why: “”
-				value: o=>dequote(o.getAttribute('content'))
-			},
-		]
-	},
-	quoting: {
-		tree: [
-			{
-				select: [selector_bases.bs4_tweet, "div.QuoteTweet", "div.QuoteTweet-container", "QuoteTweet-innerContainer"],
-				value: 'data-item-id'
-			},
-		]
-	},
-	op: {
-		tree: [
-			{
-				select: selector_bases.bs4_tweet,
-				value: 'data-screen-name'
-			},
-			selector_bases.hate_this_site(placebo, 'div[itemprop="citation"]', 'meta[itemprop="additionalName"]'), // from retweets
-			selector_bases.hate_this_site(placebo, 'div[itemprop="author"]', 'meta[itemprop="additionalName"]'),
-		]
-	},
-	id: {
-		tree: [
-			{
-				select: selector_bases.bs4_tweet,
-				value: 'data-tweet-id'
-			},
-			selector_bases.hate_this_site(BigInt, 'meta[itemprop="identifier"]'),
-		]
-	},
-	date: {
-		important: true,
-		tree: [
-			{
-				select: [selector_bases.bs4_tweet, "._timestamp"].join(' '),
-				value: o=>new Date(parseInt(o.getAttribute('data-time-ms')))
-			},
-			selector_bases.hate_this_site(p=>new Date(p), 'meta[itemprop="datePublished"]'),
-		]
-	},
-	"stats.likes": {
-		tree: [
-			selector_bases.bs4_stat_sel('favorites'),
-			selector_bases.statz_2022('Likes'),
-		]
-	},
-	"stats.rts": {
-		tree: [
-			selector_bases.bs4_stat_sel('retweets'),
-			selector_bases.statz_2022('Retweets'),
-		]
-	},
-	"stats.quotes": {
-		tree: [
-			selector_bases.statz_2022('Quotes'),
-			// this might've not been made a separate metric from retweets before 2022 despite what would now be considered 'quotes'
-			// unless actual quoting labelled as plain retweets was actually just pasting the link for a source tweet
-			// i was clean of using twitter for 2 years before being able to get a new one
-		]
-	},
-	"stats.replies": {
-		tree: [
-			{
-				select: [selector_bases.bs4_tweet, 'div.ProfileTweet-action--reply span.ProfileTweet-actionCountForPresentation'].join(' '),
-				value: o=>(isNaN(o)?0:parseInt(o)) // these number processing funcs automatically trim blank space like .trim()
-			},
-			selector_bases.hate_this_site(parseInt, 'meta[itemprop="commentCount"]'),
-			selector_bases.statz_2022('Replies'),
-		]
-	},
-	// capturing image URLs from HTML will probably be a half nightmare at this rate
-	replyto: {
-		tree: [
-			{
-				select: selector_bases.bs4_tweet,
-				value: o=>{
-					var val = o.getAttribute('data-conversation-id');
-					return isNaN(val) || val === null ? null : BigInt(val);
+			dequote: function(text) {
+				if (/^["“].+["”]$/.test(text))
+				{
+					log('quoted');
+					text = text.slice(1,-1);
 				}
+				return text;
 			},
-			selector_bases.hate_this_site(p=>BigInt(common_regex.status_filter.exec(p).groups.status), 'meta[itemprop="isPartOf"]'),
-		]
-	},
-	captime: {
-		tree: [
-			{ // need to get this some way and not have to rely on the inserted wb toolbar
-				select: selector_bases.canon_url,
-				value: o=>{
-					var link = selector_bases.hate_wm(o), caps = common_regex.capture_url.exec(link);
-					if (caps === null)
+			/**
+			*	@param {Date} d8
+			*	@returns Wayback machine snapshot timestamp
+			*/
+			wbts: (d8) => [
+				1900+d8.getYear(), d8.getMonth()+1, ...(['Date','Hours','Minutes','Seconds'].map(s=>d8['get'+s]()))
+			].map(s=>s.toString().padStart(2,'0')).join(''),
+			dump: j => JSON.stringify(j,null,'\t').replace(/([^\\])\\u0001/g, '$1\u0001'),
+			// implement func to collapse short keyvals ({likes, rts}, {text, op, id, date})
+		};
+	})(),
+	(async()=>({
+		common_props: [
+			// filter status objects with these keys to find uncaught
+			// properties in other tweets or that i have yet to support
+			// and would be necessary to include in saved files;
+			// also automatically don't include properties which have no data or are null
+			"id", "id_str", "author_id",
+			"date", "text", "source", "truncated", // what is this
+			"timestamp_ms", // appears invariably
+			"in_reply_to_status_id", "in_reply_to_status_id_str",
+			"in_reply_to_user_id", "in_reply_to_user_id_str",
+			"in_reply_to_screen_name",
+			//"contributors", // what's this, constantly = null
+			"filter_level", // what's this, constantly says "low"
+			"favorite_count", "retweet_count", "like_count", "quote_count", "reply_count", "bookmark_count", "impression_count",
+			"is_quote_status",
+			"geo", "coordinates", "place",
+			"reply_settings",
+			"possibly_sensitive",
+			"edit_history_tweet_ids", "edit_controls",
+			"conversation_id", // thing it's replying to or the tweet itself if not a reply?
+			"created_at",
+			"lang",
+			"public_metrics",
+			"retweeted_status", // if not own user's tweet, change this to just an id maybe?
+			"favorited", "retweeted",
+			//"entities", // hashtags, urls, user_mentions, symbols
+			//"attachments", // keeps showing as blank
+			//"referenced_tweets",
+			//"article", // empty...
+			//"context_annotations", // ??, looks like entities.topics
+			
+			//referenced_tweets: [ { type: 'quoted', id: '1789230252218011788' } ]
+			//referenced_tweets: [ { type: 'replied_to', id: '1789773593053733304' } ]
+		], bio_props: [
+			'description',
+			'favourites_count', // "FAVOURITE" EWWWWWWW!!!!!!!!! EWWWWWWWWWWWWWWWWWWWWWW!!!!!!!!!
+			'followers_count',
+			'friends_count', // lol
+			'geo_enabled',
+			'listed_count',
+			'location',
+			'name',
+			'statuses_count',
+			'verified',
+			'url',
+		], entity_procs: {
+			urls: (o,status)=>o.toReversed().forEach(url=>{
+				var start, end;
+				if (url.hasOwnProperty("start")) {
+					start = url.start;
+					end = url.end;
+				} else {
+					[start, end] = url.indices;
+				}
+				try {
+					status.text = status.text.insert(start, common_regex.original_url.exec(url.expanded_url).groups.target, end-start);
+				} catch {
+					log(status);
+				}
+			}),
+			user_mentions: (o,status)=>{
+				var mentions = (status.mentions = []);
+				o.forEach(user=>{
+					mentions.push({
+						id: BigInt(user.id_str),
+						name: user.name,
+						handle: user.screen_name
+					});
+				});
+			}
+		}
+	}))(),
+	(async()=>{
+		const excludeable = {
+			null: p => !(p instanceof Date) && (
+				(p === null) || (typeof p === 'object' && Object.keys(p).length < 1) ||
+				(Array.isArray(p) && p.length < 1)
+			),
+			stats: (p) => {
+				for (var i in p)
+					if (p[i] < 1)
+						delete p[i];
+				return Object.keys(p).length < 1;
+			},
+			lang: p => p === 'en',
+			canreply: p => p === 'everyone',
+			maybesens: p => !p
+		};
+		function cleanup(o,x=excludeable) { // get rid of null or redundant values (no metrics)
+			Object.keys(o).forEach(i=>{
+				if ((x[i] ?? x[null])(o[i],o,i))
+					delete o[i];
+			});
+		}
+		const field_types = {
+			"timestamp": "date",
+			"statuscode": "int",
+		}
+		function csvf2json(_) {
+			var list = Array.from(_);
+			var fields = list.shift();
+			return list.map(e=>{
+				var o = {};
+				e.forEach((val,i)=>{
+					var col = fields[i];
+					switch (field_types[col])
 					{
-						error(link);
-						return null;
+						case 'int':
+							val = (val === '-') ? null : parseInt(val);
+							break;
+						case 'date':
+							val = new Date(...common_regex.datefmt.exec(val).slice(1).map((x,i)=>{
+								if (i===1) x--; // STUPID!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+								return x;
+							}));
+							break;
 					}
-					return new Date(...caps.slice(3,9)); // I'M STUPID
-				}
+					o[col] = val;
+				});
+				return o;
+			});
+		}
+		return { excludeable, cleanup, csvf2json };
+	})(),
+	(async()=>{
+		/**
+		*	Concatenate regex patterns into a singular regex.
+		*	@param {...RegExp} rs
+		*	@returns 
+		*/
+		function concat_regex(...rs) // maybe make general toolbox style package with these specific funcs
+		{
+			var flags = '';
+			var src = '';
+			rs.forEach((r,i)=>{
+				if (!(r instanceof RegExp))
+					throw new Error("Parameter "+i+" "+String(r)+" is not regex");
+				flags += r.flags;
+				var s = r.source;
+				if (s.startsWith('^') && i > 0) // ONE THING, I
+					s = s.slice(1);
+				if (s.endsWith('$') && i < rs.length-1)
+					s = s.slice(0,-1);
+				src += s;
+			});
+			// inb4 modify source when merging where if case insensitive, change all letters in source to include upper and lower case
+			// too lazy to figure out the flags part myself https://stackoverflow.com/questions/185510
+			return new RegExp(src, flags.split("").sort().join("").replace(/(.)(?=.*\1)/g, ""));
+		}
+		function make_group(regex, name='', opt=false)
+		{
+			return new RegExp("("+(name!==''?('?<'+name.replaceAll(/[<>]/g,'\\$&')+'>'):'')+regex.source+")"+(opt?'?':''), regex.flags);
+		}
+		//const ci = /(?:)/i; // ...
+		/**
+		*	GLOB CLUTTER
+		*	@type Object.<string, RegExp>
+		*/
+		const common_regex = map((r,_,t)=>concat_regex(...(
+			Array.isArray(r) ? r.map(s=>typeof s==='string'?t[s]:s) : [r]
+		)), { // desperate again but also total mess
+			datefmt:		[/^(\d{4})/,...(new Array(5).fill(/(\d{2})/)),/$/],
+			http_proto:		[/^(https?:\/{2}\/*)(www\.)?/i],
+			archive_domain:	[/web\.archive\.org\/web\//i],
+			t_co:			['http_proto',/t\.co\/[A-Za-z0-9]/i],
+			capture_url:	['http_proto','archive_domain','datefmt',/((i[mf]|oe)_)?\//],
+			profile_url:	['http_proto',/twitter\.+com\/+(%23!)?[A-Z0-9_]+/i],
+			status_filter:	['profile_url',/\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i],
+			excks:			['capture_url','http_proto',/x\.com/i],
+		});
+		common_regex.original_url = concat_regex(make_group(common_regex.capture_url,'capture',true),/(?<target>.+)$/i);
+		return { common_regex, concat_regex, make_group };
+	})(),
+	(async()=>{
+		const selector_bases = {
+			bs4_tweet: 'div.tweet[data-tweet-id="%i"]', // .permalink-tweet
+			bs4_stats: 'div.tweet-stats-container>ul.stats>li.js-stat-%1>a', // lol
+			bs4_stat_sel: name=>({
+				select: format(selector_bases.bs4_stats, name),
+				value: o=>parseInt(o.getAttribute('data-tweet-stat-count'))
+			}),
+			canon_url: ['html','head'].map(s=>s+'>link[rel="canonical"]').join(','),
+			starts_breaking: 'div[itemprop="hasPart"]',
+			match_id: 'meta[itemprop="identifier"][content="%i"]', // HACKY AND STUPID!!!!!
+			statz_2022: p=>({
+				select: [selector_bases.starts_breaking, 'div[itemprop="interactionStatistic"]', 'meta[itemprop="name"][content="'+p+'"]'],
+				has: selector_bases.match_id, direct: true,
+				value: o=>parseInt(o.parentNode.querySelector('meta[itemprop="userInteractionCount"]').getAttribute('content'))
+			}),
+			hate_this_site: (proc=placebo, ...p) => ({
+				select: [selector_bases.starts_breaking, ...p],
+				has: selector_bases.match_id,
+				value: o=>proc(o.getAttribute('content'))
+			}),
+			meta_tag: key => ({
+				select: 'meta[property="'+key.replaceAll('"','\\"')+'"]',
+				value: o=>dequote(o.getAttribute('content'))
+			}),
+			stupid_integer: a => o => BigInt(o.getAttribute(a)), // ACTUAL AUTISM
+			hate_wm: o=>(o._wm_href!==undefined?o._wm_href:o.getAttribute('href'))
+		}, property_scanners = {
+			// covering captures pre-client-side-javascript-destruction
+			text: {
+				important: true,
+				tree: [
+					{ // from top to down, most expected and rawest form of property to most unusual if upper forms are missing
+						select: [selector_bases.bs4_tweet, "p.tweet-text"],
+						value: "innerText" // get from attribute or text in node
+						// ^ string as key or call function on object (o)=>(o.getAttribute(...))
+						// if failed to find, don't store it :(
+					},
+					{
+						select: [selector_bases.starts_breaking, 'div[data-testid="tweetText"]>span'],
+						has: selector_bases.match_id, // HACKY AND STUPID!!!!!
+						value: "textContent"
+					},
+					selector_bases.meta_tag("og:description"),
+					selector_bases.meta_tag("description")
+				]
 			},
-		]
-	},
-	capture: {
-		important: true,
-		tree: [
-			// i've locked myself into this....,
-			// but also to have it stored inside the capture helps decentralized page downloads
-			// have a concrete record of the source... UNLESS IT'S PAST 2022!!
-			// (text can't be grabbed at that point anyway, screw javascript, as i write in javascript)
+			quoting: [
+				{
+					select: [selector_bases.bs4_tweet, "div.QuoteTweet", "div.QuoteTweet-container", "QuoteTweet-innerContainer"],
+					value: selector_bases.stupid_integer('data-item-id')
+				},
+			],
+			op: [
+				{ select: selector_bases.bs4_tweet, value: 'data-screen-name' },
+				selector_bases.hate_this_site(placebo, 'div[itemprop="citation"]', 'meta[itemprop="additionalName"]'), // from retweets
+				selector_bases.hate_this_site(placebo, 'div[itemprop="author"]', 'meta[itemprop="additionalName"]'),
+			],
+			id: [
+				{ select: selector_bases.bs4_tweet, value: selector_bases.stupid_integer('data-tweet-id') },
+				selector_bases.hate_this_site(BigInt, 'meta[itemprop="identifier"]'),
+			],
+			date: {
+				important: true,
+				tree: [
+					{
+						select: [selector_bases.bs4_tweet, "._timestamp"].join(' '),
+						value: o=>new Date(parseInt(o.getAttribute('data-time-ms')))
+					},
+					selector_bases.hate_this_site(p=>new Date(p), 'meta[itemprop="datePublished"]'),
+				]
+			},
+			"stats.likes": [
+				selector_bases.bs4_stat_sel('favorites'),
+				selector_bases.statz_2022('Likes'),
+			],
+			"stats.rts": [
+				selector_bases.bs4_stat_sel('retweets'),
+				selector_bases.statz_2022('Retweets'),
+			],
+			"stats.quotes": [
+				selector_bases.statz_2022('Quotes'),
+				// this might've not been made a separate metric from retweets before 2022 despite what would now be considered 'quotes'
+				// unless actual quoting labelled as plain retweets was actually just pasting the link for a source tweet
+				// i was clean of using twitter for 2 years before being able to get a new one
+			],
+			"stats.replies": [
+				{
+					select: [selector_bases.bs4_tweet, 'div.ProfileTweet-action--reply span.ProfileTweet-actionCountForPresentation'].join(' '),
+					value: o=>(isNaN(o)?0:parseInt(o)) // these number processing funcs automatically trim blank space like .trim()
+				},
+				selector_bases.hate_this_site(parseInt, 'meta[itemprop="commentCount"]'),
+				selector_bases.statz_2022('Replies'),
+			],
+			// capturing image URLs from HTML will probably be a half nightmare at this rate
+			replyto: [
+				{
+					select: selector_bases.bs4_tweet,
+					value: o=>{
+						var val = o.getAttribute('data-conversation-id');
+						return isNaN(val) || val === null ? null : BigInt(val);
+					}
+				},
+				selector_bases.hate_this_site(p=>BigInt(common_regex.status_filter.exec(p).groups.status), 'meta[itemprop="isPartOf"]'),
+			],
+			captime: [
+				{ // need to get this some way and not have to rely on the inserted wb toolbar
+					select: selector_bases.canon_url,
+					value: o=>{
+						var link = selector_bases.hate_wm(o), caps = common_regex.capture_url.exec(link);
+						if (caps === null)
+						{
+							error("WHY?!?!", link);
+							return null;
+						}
+						return new Date(...caps.slice(3,9)); // I'M STUPID
+					}
+				},
+				{
+					select: 'meta[property="og:url"]',
+					value: o=>{
+						var link = o.getAttribute('content'), caps = common_regex.capture_url.exec(link);
+						if (caps === null)
+						{
+							error("WHY?!?!", link);
+							return null;
+						}
+						return new Date(...caps.slice(3,9));
+					}
+				},
+			],
+			capture: {
+				important: true,
+				tree: [
+					// i've locked myself into this....,
+					// but also to have it stored inside the capture helps decentralized page downloads
+					// have a concrete record of the source... UNLESS IT'S PAST 2022!!
+					// (text can't be grabbed at that point anyway, screw javascript, as i write in javascript)
+					{
+						select: selector_bases.canon_url,
+						value: selector_bases.hate_wm
+					},
+					selector_bases.meta_tag("og:url"),
+				]
+			},
+			thumb: [ selector_bases.meta_tag("og:image") ],
+		};
+		return { selector_bases, property_scanners };
+	})(),
+	(async()=>{
+		const node_props = [
+			"textContent",
+			"innerHTML",
+			"innerText",
+		];
+		function scrape(doc, scanner, id, bail_if_missing=[]) {
+			var builder = {};
+			var scanners = {};
+			var no_hope = false;
+			for (var key in scanner)
 			{
-				select: selector_bases.canon_url,
-				value: selector_bases.hate_wm
-			},
+				var q = scanner[key], sel = null, acc = null, found = false, worked = null;
+				if (Array.isArray(q))
+					q = { tree: q };
+				for (var i = 0; i < q.tree.length; i++)
+				{
+					var qs = q.tree[i].select;
+					if (Array.isArray(qs))
+						qs = qs.join(' ');
+					sel = doc.querySelector(qs.replaceAll('%i',id.toString()));
+					if (!sel)
+						continue;
+					// HACKY AND STUPID!!!!!
+					if (q.tree[i].hasOwnProperty('has')) // how fitting
+					{
+						qs = q.tree[i].select;
+						var top = doc.querySelectorAll(
+							Array.isArray(qs)?qs[0].replaceAll('%i',id.toString()):qs.replaceAll('%i',id.toString())
+						);
+						var hasnt = true;
+						for (var j = 0; j < top.length; j++)
+							if (top[j].querySelector(q.tree[i].has.replaceAll('%i',id.toString())) !== null)
+							{
+								hasnt = false;
+								sel = top[j];
+								if (Array.isArray(qs))
+									sel = sel.querySelector((q.tree[i].direct?':scope>':'')+qs.slice(1).map(s=>s.replaceAll('%i',id.toString())).join(' '));
+								break;
+							}
+						if (hasnt || sel === null)
+							continue;
+						// this was infuriating me, but i realized, there was no text (2nd tweet):
+						// https://web.archive.org/web/20220705055201/https://twitter.com/ptr__WESLEY/status/1544197289941557248
+						// so i guess it makes sense.....
+					}
+					found = true;
+					acc = q.tree[i].value;
+					if (typeof acc === 'string')
+					{
+						if (!node_props.includes(acc))
+						{
+							var attr = acc; // ugh
+							acc = o=>o.getAttribute(attr);
+						}
+					}
+					worked = i;
+					break;
+				}
+				var desc = builder;
+				if (!found && bail_if_missing.includes(key))
+					no_hope = true;
+				if (!q.important && !found)
+					continue;
+				key.split('.').forEach((k,x,c)=>{
+					if (x<c.length-1)
+					{
+						if (!desc.hasOwnProperty(k))
+							desc[k] = {};
+						desc = desc[k];
+					}
+					else
+					{
+						try {
+							var content = (!found ? ("MISSING") : (typeof acc === 'function' ? acc(sel) : sel[acc]));
+							if (found && LOG_SCANNERS)
+								scanners[key] = worked; // log which selector worked first
+							if (typeof content === 'string')
+								content = content.trim();
+							desc[k] = content;
+						} catch(e) {
+							error(e.message);
+							error(id);
+							error(key);
+							error(q.tree[worked]);
+						}
+					}
+				});
+			}
+			if (LOG_SCANNERS)
+			{
+				if (false)
+				for (var i in scanners) // die a-gnostics
+				{
+					var test = scanner[i].tree;
+					scanners[i] = {
+						worked_index: scanners[i],
+						worked: test[scanners[i]].select,
+						last: test.length-1
+					};
+				}
+				builder._scanners = scanners;
+			}
+			if (no_hope)
+			{
+			//	log(doc.innerHTML);
+				return null;
+			}
+			return builder;
+		}
+		return { scrape };
+	})(),
+	(async()=>({
+		/**
+		*	@param {object} a
+		*	@param {object} b
+		*	@param {Array<string>} x Ignore keys
+		*	@returns Object differences to print
+		*/
+		deduce: function(a,b,x=[]) { // diff style printing
+			a = {...a};
+			b = {...b};
+			x.forEach(k=>{
+				if (a.hasOwnProperty(k))
+					delete a[k];
+				if (b.hasOwnProperty(k))
+					delete b[k];
+			});
+			var diff = detailedDiff(a,b);
+			diff.first = a;
+			var style = {
+				first: { prefix: ' ', color: 'lightgray' },
+				added: { prefix: '+', color: 'lime' },
+				deleted: { prefix: '-', color: 'red' },
+				updated: { prefix: '=', color: [127, 213, 250] }
+			}
+			var noDiff = true;
+			Object.keys(style).forEach(s=>{
+				if (s === 'first')
+					return;
+				if (Object.keys(diff[s]).length > 0)
+					noDiff = false;
+			});
+			return (noDiff ? '' : ('\n'+Object.keys(style).map(s=>Bun.color(style[s].color,'ansi')+
+				style[s].prefix+inspect(JSON.parse(JSON.stringify(diff[s]))/*disgusting*/,100,null)).join('\n')+'\n\x1b[0m'));
+		},
+		/**
+		*	turn normally single standing property in an object into an array if checked
+		*	with another object that also has a same singular property but different value
+		*	and merge both objects' values into the array
+		*	@param {object} old_obj Object with old properties
+		*	@param {object} new_obj Object with new properties
+		*	@param {*} prop Property to merge
+		*	@param {function(object, *):any} format Value formatter
+		*	@param {function(object,object,*):boolean} do_if Conditional
+		*	@returns {void}
+		*/
+		mergeSingularity: function(old_obj, new_obj, prop, format = (o,p) => o[p], do_if = () => true) {
+			if (!old_obj.hasOwnProperty(prop) || !new_obj.hasOwnProperty(prop))
+				return;
+			if (!do_if(old_obj,new_obj,prop))
+				return;
+			if (!Array.isArray(old_obj[prop]))
+				old_obj[prop] = [format(old_obj,prop)];
+			old_obj[prop].push(format(new_obj,prop));
+			delete new_obj[prop];
+		},
+		/**
+		*	@param {*} Obj Thing
+		*	@param {function} Do Runs if object isn't null
+		*	@param {function} Else Runs if object is null
+		*/
+		With: function(Obj,Do,Else=()=>{}) {
+			if (Obj === null ||
+				Obj === undefined ||
+				typeof Obj === 'undefined')
+				Else(Obj);
+			else
+				Do(Obj);
+		}, mergers: [
+			{ props: ['stats','_scanners'], merger: (o,p) => ({_time: o.captime, /*_cap: o.capture,*/ ...o[p]}) },
+			{ props: ['capture','captime'], merger: (o,p) => o[p] },
+			{ props: ['format','replyto'], merger: (o,p) => [o.captime, o[p]] },
 		]
-	},
-};
+	}))()
+])).then(r=>{
+	r.forEach(o=>Object.assign(globalThis,o));
+	console.timeEnd("defines");
+});
 var LOG_SCANNERS = Bun.env.LOG_SCANNERS==='1';
 var LOG_HTML_RES = Bun.env.LOG_HTML_RES==='1';
-function scrape(doc, scanner, id, bail_if_missing=[]) {
-	var builder = {};
-	var scanners = {};
-	var no_hope = false;
-	for (var key in scanner)
-	{
-		var q = scanner[key], sel = null, acc = null, found = false, worked = null;
-		for (var i = 0; i < q.tree.length; i++)
-		{
-			var qs = q.tree[i].select;
-			if (Array.isArray(qs))
-				qs = qs.join(' ');
-			sel = doc.querySelector(qs.replaceAll('%i',id.toString()));
-			if (!sel)
-				continue;
-			// HACKY AND STUPID!!!!!
-			if (q.tree[i].hasOwnProperty('has')) // how fitting
-			{
-				qs = q.tree[i].select;
-				var top = doc.querySelectorAll(
-					Array.isArray(qs)?qs[0].replaceAll('%i',id.toString()):qs.replaceAll('%i',id.toString())
-				);
-				var hasnt = true;
-				for (var j = 0; j < top.length; j++)
-					if (top[j].querySelector(q.tree[i].has.replaceAll('%i',id.toString())) !== null)
-					{
-						hasnt = false;
-						sel = top[j];
-						if (Array.isArray(qs))
-							sel = sel.querySelector((q.tree[i].direct?':scope>':'')+qs.slice(1).map(s=>s.replaceAll('%i',id.toString())).join(' '));
-						break;
-					}
-				if (hasnt || sel === null)
-					continue;
-				// this was infuriating me, but i realized, there was no text (2nd tweet):
-				// https://web.archive.org/web/20220705055201/https://twitter.com/ptr__WESLEY/status/1544197289941557248
-				// so i guess it makes sense.....
-			}
-			found = true;
-			acc = q.tree[i].value;
-			if (typeof acc === 'string')
-			{
-				if (!node_props.includes(acc))
-				{
-					var attr = acc; // ugh
-					acc = o=>o.getAttribute(attr);
-				}
-			}
-			worked = i;
-			break;
-		}
-		var desc = builder;
-		if (!found && bail_if_missing.includes(key))
-			no_hope = true;
-		if (!q.important && !found)
-			continue;
-		key.split('.').forEach((k,x,c)=>{
-			if (x<c.length-1)
-			{
-				if (!desc.hasOwnProperty(k))
-					desc[k] = {};
-				desc = desc[k];
-			}
-			else
-			{
-				try {
-					var content = (!found ? ("MISSING") : (typeof acc === 'function' ? acc(sel) : sel[acc]));
-					if (found && LOG_SCANNERS)
-						scanners[key] = worked; // log which selector worked first
-					if (typeof content === 'string')
-						content = content.trim();
-					desc[k] = content;
-				} catch(e) {
-					error(e.message);
-					error(key);
-					error(q.tree[worked]);
-				}
-			}
-		});
-	}
-	if (LOG_SCANNERS)
-	{
-		if (false)
-		for (var i in scanners) // die a-gnostics
-		{
-			var test = scanner[i].tree;
-			scanners[i] = {
-				worked_index: scanners[i],
-				worked: test[scanners[i]].select,
-				last: test.length-1
-			};
-		}
-		builder._scanners = scanners;
-	}
-	if (no_hope)
-	{
-	//	log(doc.innerHTML);
-		return null;
-	}
-	return builder;
-}
-function deduce(a,b,x=[]) { // diff style printing
-	a = {...a};
-	b = {...b};
-	x.forEach(k=>{
-		if (a.hasOwnProperty(k))
-			delete a[k];
-		if (b.hasOwnProperty(k))
-			delete b[k];
-	});
-	var diff = detailedDiff(a,b);
-	diff.first = a;
-	var style = {
-		first: { prefix: ' ', color: 'lightgray' },
-		added: { prefix: '+', color: 'lime' },
-		deleted: { prefix: '-', color: 'red' },
-		updated: { prefix: '=', color: [127, 213, 250] }
-	}
-	var noDiff = true;
-	Object.keys(style).forEach(s=>{
-		if (s === 'first')
-			return;
-		if (Object.keys(diff[s]).length > 0)
-			noDiff = false;
-	});
-	return (noDiff ? '' : ('\n'+Object.keys(style).map(s=>Bun.color(style[s].color,'ansi')+
-		style[s].prefix+inspect(JSON.parse(JSON.stringify(diff[s]))/*disgusting*/,100,null)).join('\n')+'\n\x1b[0m'));
-}
-var mergers = [
-	{
-		props: ['stats','_scanners'],
-		merger: (o,p) => ({_time: o.captime, /*_cap: o.capture,*/ ...o[p]})
-	},
-	{
-		props: ['format'],
-		merger: (o,p) => [o.captime, o[p]]
-	},
-	{
-		props: ['capture','captime'],
-		merger: (o,p) => o[p]
-	},
-];
-/// turn normally single standing property in an object into an array if checked
-/// with another object that also has a same singular property but different value
-/// and merge both objects' values into the array
-function mergeSingularity(old_object, new_object, prop, format = (o,p) => o[p], do_if = () => true) {
-	if (!old_object.hasOwnProperty(prop) || !new_object.hasOwnProperty(prop))
-		return;
-	if (!do_if(old_object,new_object,prop))
-		return;
-	if (!Array.isArray(old_object[prop]))
-		old_object[prop] = [format(old_object,prop)];
-	old_object[prop].push(format(new_object,prop));
-	delete new_object[prop];
-}
-function With(Obj,Do,Else=()=>{}) {
-	if (Obj === null ||
-		Obj === undefined ||
-		typeof Obj === 'undefined')
-		Else(Obj);
-	else
-		Do(Obj);
-}
-const wbts = (d8) => [
-	1900+d8.getYear(), d8.getMonth()+1, ...(['Date','Hours','Minutes','Seconds'].map(s=>d8['get'+s]()))
-].map(s=>s.toString().padStart(2,'0')).join('');
-const excludeable = {
-	null: p => !(p instanceof Date) && (
-		(p === null) || (typeof p === 'object' && Object.keys(p).length < 1) ||
-		(Array.isArray(p) && p.length < 1)
-	),
-	stats: (p) => {
-		for (var i in p)
-			if (p[i] < 1)
-				delete p[i];
-		return Object.keys(p).length < 1;
-	},
-	lang: p => p === 'en',
-	canreply: p => p === 'everyone',
-	maybesens: p => !p
-};
-function cleanup(o,x=excludeable) { // get rid of null or redundant values (no metrics)
-	Object.keys(o).forEach(i=>{
-		if ((x[i] ?? x[null])(o[i],o,i))
-			delete o[i];
-	});
-}
-const entity_procs = {
-	urls: (o,status)=>{
-		o.toReversed().forEach(url=>{
-			var start, end;
-			if (url.hasOwnProperty("start")) {
-				start = url.start;
-				end = url.end;
-			} else {
-				[start, end] = url.indices;
-			}
-			try {
-				status.text = status.text.insert(start, common_regex.original_url.exec(url.expanded_url).groups.target, end-start);
-			} catch {
-				log(status);
-			}
-		});
-	},
-	user_mentions: (o,status)=>{
-		var mentions = (status.mentions = []);
-		o.forEach(user=>{
-			mentions.push({
-				id: BigInt(user.id_str),
-				name: user.name,
-				handle: user.screen_name
-			});
-		});
-	}
-};
-//const probably_missing = ["source", "truncate"];
-// some totally good users to test (maybe actually because of varying data, but also, LOTS OF DOWNLOADING!):
-// 322ahsiws, ptr__WESLEY
-var gc_interval = 0;
-var test = {}; // collection test
-// you may be old but are you this old https://web.archive.org/web/*/https://twitter.com/%23!*
-log("Processing "+user_target);
-if (user_target.startsWith('@'))
-	user_target = user_target.substr(1);
-var archive = {
-	users: {},
-	tweets: test
-};
-// (\/+(likes|retweets(\/+with_comments)?))?
-const field_types = {
-	"timestamp": "date",
-	"statuscode": "int",
-}
-function csvf2json(_) {
-	var list = Array.from(_);
-	var fields = list.shift();
-	return list.map(e=>{
-		var o = {};
-		e.forEach((val,i)=>{
-			var col = fields[i];
-			switch (field_types[col])
-			{
-				case 'int':
-					val = (val === '-') ? null : parseInt(val);
-					break;
-				case 'date':
-					val = new Date(...common_regex.datefmt.exec(val).slice(1).map((x,i)=>{
-						if (i===1) x--; // STUPID!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-						return x;
-					}));
-					break;
-			}
-			o[col] = val;
-		});
-		return o;
-	});
-}
-const best_fields = ["original","mimetype","statuscode","timestamp"];
-const no_errors = /[45]..|30[12]/;
+//var INFECTIOUS = Bun.env.INFECTIOUS==='1';
+// (save tweets not belonging to the target user in the captures), check /i/status in the loop
+
+// for 2015 timeline: Array.from(document.querySelectorAll('#timeline #stream-items-id .tweet.original-tweet')).map(e=>e.getAttribute('data-tweet-id'))
+// should've also been doing same-user replies because they could also not be captured as permalinks
+const best_fields = ["original","mimetype","statuscode","timestamp"], no_errors = /[45]..|30[12]/;
 const _2XX_only = "!statuscode:"+(no_errors.source); // REDIRS MAKING ME SCHIZOPHRENIC, BUT SOMEHOW PARSED AS BROKEN PAGES
 // ^ filter this common stuff because i then wonder what other specific codes get saved and in what scenarios
-const host = "https://web.archive.org/";
-const ns = host+"web/";
+const host = "https://web.archive.org/", ns = host+"web/";
 // also scrape profile timeline
 // endless loading was being captured !??!?! https://web.archive.org/web/20190601042926/https://twitter.com/wezinator35
 // https://web.archive.org/web/*/https://twitter.com/i/profiles/show/Wezinator35/timeline/tweets*
@@ -588,6 +618,23 @@ const api_url = (endp,params,filter=[]) => (host+escape(endp)+'?'+q(params)+(fil
 // and nitter (the only contribution graf has ever brought to the interwebs is having a continuously working instance)
 // new TODO: make array of archive hosts and how to parse them (+url search) to get to the core data required, because i aint rewriting jack
 // and i don't want to deal with javascript from advanced web replays (like archive.ph or GA) to load freaking plain text
+
+//const probably_missing = ["source", "truncate"];
+// some totally good users to test (maybe actually because of varying data, but also, LOTS OF DOWNLOADING!):
+// 322ahsiws, ptr__WESLEY
+var gc_interval = 0;
+var as_interval = 50;
+var periodic_save = true;
+// you may be old but are you this old https://web.archive.org/web/*/https://twitter.com/%23!*
+log("Processing "+user_target);
+if (user_target.startsWith('@'))
+	user_target = user_target.substr(1);
+var test = {}; // collection test
+var archive = {
+	users: {},
+	tweets: test
+};
+// (\/+(likes|retweets(\/+with_comments)?))?
 do {
 	var entrylist = null;
 	log("Loading "+user_target+"/status/*");
@@ -607,6 +654,7 @@ do {
 		continue;
 	}
 	entrylist = await req.json();
+	await loading;
 	assert(entrylist, "Entry list not valid.");
 	if (entrylist.length < 1)
 	{
@@ -628,13 +676,16 @@ do {
 	for (var i = 0; i < entrylist.length; i++)
 	{
 		var	req, /* forgot to apply timestamp value to the capture url, uhhhh */
-			cap = ns+wbts(entrylist[i].timestamp)+"id_/"+entrylist[i].original,
-			// THANKS WAYBACK, but also more user friendly; what would top it off is a proper gallery thing
+			cap = ns+wbts(entrylist[i].timestamp)+"js_/"+entrylist[i].original,
+			// I HATE THIS STUPID WEBSITE
+			// https://wiki.archiveteam.org/index.php/Internet_Archive#:~:text=id_%20Identity%20%2D%20perform,toolbar%20upon%20loading.
+			// id_ doesn't transform original links to have WM prefix
 			ct = new Date(
 				req.headers.get("x-archive-orig-last-modified") ??
 				req.headers.get("x-archive-orig-date") ??
 				req.headers.get("memento-datetime")
 			);
+		var teststr = '('+wbts(entrylist[i].timestamp)+'/'+id+')';
 		try {
 			req = await fetch(cap);
 		} catch(why) {
@@ -644,7 +695,6 @@ do {
 		}
 		var type = getExtension(req.headers.get('content-type'));
 		var id = BigInt(common_regex.status_filter.exec(entrylist[i].original).groups.status);
-		var teststr = '('+wbts(entrylist[i].timestamp)+'/'+id+')';
 		// 2024-01-01T00:00:00.000Z
 		var status = null;
 		var user = null;
@@ -670,7 +720,8 @@ do {
 				var doc = parse(await req.text());
 				doc.querySelectorAll('.u-hidden').forEach(e=>e.remove());
 				status = scrape(doc, property_scanners, id, ['text']);
-				//user = scrape(doc, user_scanners, id, []);
+			//	status.id = BigInt(status.id);
+			//	user = scrape(doc, user_scanners, id, []);
 				// need to find a way to skip over the anonymously scraped page captures
 				// that got destroyed by javascript on the twitter domain
 				if (status === null || (status.hasOwnProperty('text') && status.text === ''))
@@ -707,6 +758,7 @@ do {
 				var extradata = null;
 				if (res.hasOwnProperty('data')) // wtf is this https://web.archive.org/web/20221210111551/https://twitter.com/ptr__WESLEY/status/1601536165697310720
 				{
+					extradata = res.includes;
 					res = res.data;
 					op = res.author_id ?? null;
 					res.id_str = res.id ?? null;
@@ -717,21 +769,31 @@ do {
 						// get tweets that match the current user id
 						for (var k = 0; k < res[rr].length; k++)
 							if (res[rr][k].type === 'replied_to')
+							{
 								res.in_reply_to_status_id_str = res[rr][k].id;
+								break; // ???
+							}
 					}
 					res = {
 						...res,
 						...(res.public_metrics ?? {})
 					};
+					if (res.hasOwnProperty('tweets'))
+					{
+						var why = res.tweets.find(e=>e.id===id);
+						delete res.tweets;
+						Object.assign(res, why);
+					}
 					delete res.public_metrics;
-					extradata = res.includes;
 				}
+				op = (res.user ?? {}).id_str ?? op;
 				extradata = extradata ?? {};
 			//	else
 			//		log(inspect(res, 100, null, true));
 			//	log(res);
 				status = {
-					id: BigInt(res.id_str),
+				//	id: BigInt(res.id_str),
+					op: BigInt(op),
 				//	date: new Date(res.created_at),
 					date: new Date(res.timestamp_ms === undefined ? res.created_at : parseInt(res.timestamp_ms)),
 					text: res.text, src: res.source, capture: req.url,
@@ -748,7 +810,8 @@ do {
 					coords: res.coordinates ?? null, place: res.place ?? null,
 					lang: res.lang ?? null, trunc: res.truncated, captime: entrylist[i].timestamp, // ..........
 					canreply: res.reply_settings ?? null, maybesens: res.possibly_sensitive ?? null,
-					edits: (res.edit_history_tweet_ids ?? [null]).slice(1) // guessing goes from oldest to newest
+					alt: (res.note_tweet??{text:null}).text,
+					edits: (res.edit_history_tweet_ids ?? [null]).slice(1).map(BigInt) // guessing goes from oldest to newest
 				};
 				if (res.hasOwnProperty("entities"))
 				{
@@ -760,7 +823,7 @@ do {
 			//	log(req);
 			//	log(res);
 			//	w(res.timestamp_ms+"\r");
-				user = res.user;
+				user = res.hasOwnProperty('users') ? res.users.find(e=>BigInt(e.id)===BigInt(op)) : res.user;
 				if (res.hasOwnProperty("extended_tweet"))
 					status.text = res.extended_tweet.full_text;
 				//if (res.hasOwnProperty("includes")) // uhhh
@@ -774,12 +837,12 @@ do {
 				}
 				var missed_something = false;
 				var important = (o=>{ // maybe not
-					var i = {};
+					var x = {};
 					Object.keys(o)
 						.filter(e => common_props.indexOf(e) === -1 &&
 							!(o[e] === null || o[e] === undefined || !Object.hasOwn(o[e])))
 						.forEach(e => (missed_something = true, i[e] = o[e]));
-					return i;
+					return x;
 				})(res);
 				if (missed_something)
 				{
@@ -803,7 +866,7 @@ do {
 						joined: new Date(user.created_at),
 						captime: user.captime, // HACK!!
 						// https://youtube.com/clip/UgkxI6PH4Hgu4of44nqnpU1T8Mo31AyGTI1V
-					}, tweets: test
+					}
 				};
 				var bio = archive.users[user_id].bio;
 				bio_props.forEach(prop=>bio[prop]=user[prop]);
@@ -820,7 +883,7 @@ do {
 			}
 		},()=>{
 			if (type === 'json')
-				error("user somehow missing");
+				error("user somehow missing",id,res);
 		});
 		status.text = unesc(status.text);
 		cleanup(status);
@@ -834,14 +897,14 @@ do {
 			// compare different values between snapshots like stats
 			var old_capture = test[idstr];
 			w('    got duplicate ('+wbts(ct)+'/'+id+')\r');
-			w(deduce(old_capture,status,['captime','capture','_scanners']));
+			w(deduce(old_capture,status,['captime','capture','_scanners','thumb']));
 			var d = detailedDiff(old_capture,status);
 			d = { ...(d.added??{}), ...(d.updated??{}) };
-			for (var i in mergers) // works out for arrays and objects so merger names are optional
+			for (var x in mergers) // works out for arrays and objects so merger names are optional
 			{
-				mergers[i].props.forEach(k=>{
+				mergers[x].props.forEach(k=>{
 					if (!d.hasOwnProperty(k)) return;
-					mergeSingularity(old_capture, d, k, mergers[i].merger);
+					mergeSingularity(old_capture, d, k, mergers[x].merger);
 					delete status[k];
 				});
 			}
@@ -855,6 +918,11 @@ do {
 			gc_interval = 0;
 			Bun.gc(true); // seriously thinking GC in javascript actually works...
 		}
+		if (periodic_save)
+		{
+			if (Object.keys(test).length % as_interval === 0)
+				writeFileSync(user_target+"_statuses.json", dump(archive));
+		}
 	//	await sleep(100); // got a 429, or that was a false alarm and how the page was actually saved.....
 	}
 	break;
@@ -865,7 +933,7 @@ do {
 Object.keys(archive.users).forEach(why=>{
 	delete archive.users[why].bio.captime;
 });
-writeFileSync(user_target+"_statuses.json", JSON.stringify(archive,null,'\t').replace(/([^\\])\\u0001/g, '$1\u0001'));
+writeFileSync(user_target+"_statuses.json", dump(archive));
 
 // stupid thing is cutting off
 /*writeFileSync(user_target+"_statuses.json.xz",
