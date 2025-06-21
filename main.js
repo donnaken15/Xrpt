@@ -48,21 +48,42 @@ const format = (str, ...params) => String(str).replace(/(((?!%%)(.)|^)%)([1-9][0
 // couldn't get %0 working, unless i messed something up >:(
 var loading = (Promise.all([
 	(async()=>{
-		const BIGINT_MARKER = 'n';
+		BigInt.prototype.JSON_MARKER = 'n';
+		Date.prototype.JSON_MARKER = 'd';
 		//																			64								 96
 		//																			|								 |
-		const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
+		const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~\x7F'; // 
 		//const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz  !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ';
-		BigInt.prototype.toJSON = function() {
-			var _ = '', val = this, rdx = BigInt(bc.length);
+		function tinyint(v,m='n') // how oxymoronic
+		{
+			var _ = '', val = BigInt(v), rdx = BigInt(bc.length);
 			do { _ = bc[parseInt(val % rdx)] + _; } while (val >= rdx, val /= rdx);
-			return BIGINT_MARKER + _; // stupid JSON has to store it as \u0001n
+			return '\x01' + m + _; // stupid JSON has to store it as \u0001n // 
 			// and i don't want to have to intrude on actual usage of other characters
+		}
+		function expand(i,c=BigInt)
+		{
+			var x = i.split('');
+			var y = 0;
+			var z = BigInt(0);
+			while (x.length > 0)
+			{
+				z += BigInt(bc.indexOf(x.pop()))*(BigInt(bc.length)**BigInt(y));
+				y++;
+			}
+			return c(z);
+		}
+		const date_rgx = /^(?<Y>\d{4})\-(?<M>\d{2})-(?<D>\d{2})T(?<h>\d{2}):(?<m>\d{2}):(?<s>\d{2}\.\d{2})Z$/;
+		Date.prototype.toString = Date.prototype.toLocaleString;
+		Date.prototype.toJSON = function() {
+			return tinyint(this.getTime(),this.JSON_MARKER);
+		};
+		BigInt.prototype.toJSON = function() {
+			return tinyint(this,this.JSON_MARKER);
 		};
 		String.prototype.insert = function(pos,text,erase=0) {
 			return [ this.slice(0,pos), text, this.slice(pos+erase) ].join('');
 		};
-		Date.prototype.toString = Date.prototype.toLocaleString;
 		return {
 			assert: (o,m="Object not valid.") => { // when integrating flow, use import instead
 				if (typeof o === 'undefined' || o === undefined || o === null || o === false)
@@ -84,7 +105,13 @@ var loading = (Promise.all([
 				1900+d8.getYear(), d8.getMonth()+1, ...(['Date','Hours','Minutes','Seconds'].map(s=>d8['get'+s]()))
 			].map(s=>s.toString().padStart(2,'0')).join(''),
 			dump: j => JSON.stringify(j,null,'\t').replace(/([^\\])\\u0001/g, '$1\u0001'),
-			// implement func to collapse short keyvals ({likes, rts}, {text, op, id, date})
+			restore: s => JSON.parse(s.replaceAll('\x01','\\u0001'), (k,v,c) => {
+				return (typeof v==='string' && v.startsWith('\x01')) ?
+					expand(v.substring(2),{
+						d: v=>new Date(parseInt(v)),
+						n: BigInt
+					}[v[1]]) : ((date_rgx.test(v) && (['date','captime','joined'].includes(k))) ? new Date(v) : v);
+			})
 		};
 	})(),
 	(async()=>({
@@ -93,26 +120,20 @@ var loading = (Promise.all([
 			// properties in other tweets or that i have yet to support
 			// and would be necessary to include in saved files;
 			// also automatically don't include properties which have no data or are null
-			"id", "id_str", "author_id",
-			"date", "text", "source", "truncated", // what is this
+			"id", "id_str", "author_id", "date", "text", "source",
+			"truncated", // what is this
 			"timestamp_ms", // appears invariably
 			"in_reply_to_status_id", "in_reply_to_status_id_str",
-			"in_reply_to_user_id", "in_reply_to_user_id_str",
-			"in_reply_to_screen_name",
+			"in_reply_to_user_id", "in_reply_to_user_id_str", "in_reply_to_screen_name",
 			//"contributors", // what's this, constantly = null
 			"filter_level", // what's this, constantly says "low"
-			"favorite_count", "retweet_count", "like_count", "quote_count", "reply_count", "bookmark_count", "impression_count",
-			"is_quote_status",
-			"geo", "coordinates", "place",
-			"reply_settings",
-			"possibly_sensitive",
-			"edit_history_tweet_ids", "edit_controls",
+			"favorite_count", "retweet_count", "like_count", "quote_count",
+			"reply_count", "bookmark_count", "impression_count",
+			"is_quote_status", "reply_settings", "geo", "coordinates", "place",
+			"possibly_sensitive", "edit_history_tweet_ids", "edit_controls",
 			"conversation_id", // thing it's replying to or the tweet itself if not a reply?
-			"created_at",
-			"lang",
-			"public_metrics",
-			"retweeted_status", // if not own user's tweet, change this to just an id maybe?
-			"favorited", "retweeted",
+			"created_at", "lang", "public_metrics",
+			"favorited", "retweeted", "retweeted_status", // if not own user's tweet, change this to just an id maybe?
 			//"entities", // hashtags, urls, user_mentions, symbols
 			//"attachments", // keeps showing as blank
 			//"referenced_tweets",
@@ -122,17 +143,10 @@ var loading = (Promise.all([
 			//referenced_tweets: [ { type: 'quoted', id: '1789230252218011788' } ]
 			//referenced_tweets: [ { type: 'replied_to', id: '1789773593053733304' } ]
 		], bio_props: [
-			'description',
-			'favourites_count', // "FAVOURITE" EWWWWWWW!!!!!!!!! EWWWWWWWWWWWWWWWWWWWWWW!!!!!!!!!
-			'followers_count',
-			'friends_count', // lol
-			'geo_enabled',
-			'listed_count',
-			'location',
-			'name',
-			'statuses_count',
-			'verified',
-			'url',
+			'description', 'statuses_count', 'name', 'verified', 'url',
+			'followers_count', 'favourites_count', // "FAVOURITE" EWWWWWWW!!!!!!!!! EWWWWWWWWWWWWWWWWWWWWWW!!!!!!!!!
+			'listed_count', 'friends_count', // lol
+			'geo_enabled', 'location',
 		], entity_procs: {
 			urls: (o,status)=>o.toReversed().forEach(url=>{
 				var start, end;
@@ -241,7 +255,47 @@ var loading = (Promise.all([
 		{
 			return new RegExp("("+(name!==''?('?<'+name.replaceAll(/[<>]/g,'\\$&')+'>'):'')+regex.source+")"+(opt?'?':''), regex.flags);
 		}
-		//const ci = /(?:)/i; // ...
+		const esc4rgx = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // why does everyone lie to me
+		function key_collapse(dump,adj_keys) {
+			var build = [];
+			adj_keys.forEach(k=>build.push(
+				concat_regex(make_group(/\t+/),/"/,make_group(new RegExp(esc4rgx(k))),/": /,make_group(/.+/),/$\n/gm)
+			)); // TODO: MAKE OPTIONAL TO AVOID MULTIPLE CALL HACK
+			var pattern = concat_regex(...build);
+			var res = dump;
+			var cap;
+			while ((cap = pattern.exec(res)) !== null)
+			{
+				var insert = [];
+				var cc = Array.from(cap).length;
+				for (var i = 2; i < cc; i += 3)
+					insert.push('"'+cap[i]+'": '+cap[i+1]);
+				// turn this ^ into single line using
+				// var insert = Array.from(cap).filter((_,i)=>i>=2&&(i-2)%3===0&&_!==undefined);
+				// and map
+				res = res.insert(cap.index, cap[1]+insert.join(' ')+'\n', cap[0].length);
+			}
+			return res;
+		}
+		const short_array = concat_regex(
+			/^(?<i>\s*)\[($\n^\s*(.*))/,
+			...(new Array(2).fill(make_group(/,$\n^\s*(.*)/,'',true))),
+			/$\n\s*\](,)?/gmi
+		);
+		function array_collapse(dump) {
+			var res = dump, cap;
+			for (var i = 0; i < 2; i++) // die, regex101 doesn't have this odds not matching problem
+			{
+				while ((cap = short_array.exec(res)) !== null)
+				{
+					// want to see if this can be cancelled if the line gets too wide
+					var insert = Array.from(cap).filter((_,i)=>i>=3&&(i-3)%2===0&&_!==undefined);
+					//insert.reduce((a,b)=>a.length+b.length+2)+4+1 //asdf asdf asdf asdf asdf
+					res = res.insert(cap.index, cap[1]+'[ '+insert.join(', ')+' ]'+(cap[cap.length-1]??''), cap[0].length);
+				}
+			}
+			return res;
+		}
 		/**
 		*	GLOB CLUTTER
 		*	@type Object.<string, RegExp>
@@ -249,9 +303,10 @@ var loading = (Promise.all([
 		const common_regex = map((r,_,t)=>concat_regex(...(
 			Array.isArray(r) ? r.map(s=>typeof s==='string'?t[s]:s) : [r]
 		)), { // desperate again but also total mess
+		//	ci:				/(?:)/i, // ...
+			http_proto:		/^(https?:\/{2}\/*)(www\.)?/i,
+			archive_domain:	/web\.archive\.org\/web\//i,
 			datefmt:		[/^(\d{4})/,...(new Array(5).fill(/(\d{2})/)),/$/],
-			http_proto:		[/^(https?:\/{2}\/*)(www\.)?/i],
-			archive_domain:	[/web\.archive\.org\/web\//i],
 			t_co:			['http_proto',/t\.co\/[A-Za-z0-9]/i],
 			capture_url:	['http_proto','archive_domain','datefmt',/((i[mf]|oe)_)?\//],
 			profile_url:	['http_proto',/twitter\.+com\/+(%23!)?[A-Z0-9_]+/i],
@@ -259,7 +314,7 @@ var loading = (Promise.all([
 			excks:			['capture_url','http_proto',/x\.com/i],
 		});
 		common_regex.original_url = concat_regex(make_group(common_regex.capture_url,'capture',true),/(?<target>.+)$/i);
-		return { common_regex, concat_regex, make_group };
+		return { common_regex, concat_regex, make_group, key_collapse, array_collapse };
 	})(),
 	(async()=>{
 		const selector_bases = {
@@ -315,6 +370,11 @@ var loading = (Promise.all([
 				},
 			],
 			op: [
+				{ select: selector_bases.bs4_tweet, value: selector_bases.stupid_integer('data-user-id') },
+				selector_bases.hate_this_site(BigInt, 'div[itemprop="citation"]', 'meta[itemprop="identifier"]'), // ??????
+				selector_bases.hate_this_site(BigInt, 'div[itemprop="author"]', 'meta[itemprop="identifier"]'),
+			],
+			username: [
 				{ select: selector_bases.bs4_tweet, value: 'data-screen-name' },
 				selector_bases.hate_this_site(placebo, 'div[itemprop="citation"]', 'meta[itemprop="additionalName"]'), // from retweets
 				selector_bases.hate_this_site(placebo, 'div[itemprop="author"]', 'meta[itemprop="additionalName"]'),
@@ -343,8 +403,9 @@ var loading = (Promise.all([
 			],
 			"stats.quotes": [
 				selector_bases.statz_2022('Quotes'),
-				// this might've not been made a separate metric from retweets before 2022 despite what would now be considered 'quotes'
-				// unless actual quoting labelled as plain retweets was actually just pasting the link for a source tweet
+				// this might've not been made a separate metric from retweets before 2022 despite what would now be
+				// considered 'quotes' unless actual quoting labelled as plain retweets was actually just pasting the
+				// link for a source tweet
 				// i was clean of using twitter for 2 years before being able to get a new one
 			],
 			"stats.replies": [
@@ -361,6 +422,9 @@ var loading = (Promise.all([
 					select: selector_bases.bs4_tweet,
 					value: o=>{
 						var val = o.getAttribute('data-conversation-id');
+						if (val === o.getAttribute('data-tweet-id')) // god help
+							return null;
+						// https://web.archive.org/web/20190921143748/https://twitter.com/322ahsiws/status/1170006750558412801
 						return isNaN(val) || val === null ? null : BigInt(val);
 					}
 				},
@@ -601,7 +665,7 @@ var loading = (Promise.all([
 });
 var LOG_SCANNERS = Bun.env.LOG_SCANNERS==='1';
 var LOG_HTML_RES = Bun.env.LOG_HTML_RES==='1';
-//var INFECTIOUS = Bun.env.INFECTIOUS==='1';
+var INFECTIOUS = Bun.env.INFECTIOUS==='1';
 // (save tweets not belonging to the target user in the captures), check /i/status in the loop
 
 // for 2015 timeline: Array.from(document.querySelectorAll('#timeline #stream-items-id .tweet.original-tweet')).map(e=>e.getAttribute('data-tweet-id'))
@@ -613,6 +677,8 @@ const host = "https://web.archive.org/", ns = host+"web/";
 // also scrape profile timeline
 // endless loading was being captured !??!?! https://web.archive.org/web/20190601042926/https://twitter.com/wezinator35
 // https://web.archive.org/web/*/https://twitter.com/i/profiles/show/Wezinator35/timeline/tweets*
+// and here https://web.archive.org/web/20130607042200/https://twitter.com/OrdinaryGamers
+// https://web.archive.org/web/20130607042216/https://twitter.com/i/profiles/show/OrdinaryGamers/timeline/with_replies?include_available_features=1&include_entities=1&max_id=339238727652106239
 const api_url = (endp,params,filter=[]) => (host+escape(endp)+'?'+q(params)+(filter.map(s=>'&filter='+s.replaceAll('&','%26')).join('')));
 // should do archive.ph too, if even viable to automatically grab stuff from
 // and nitter (the only contribution graf has ever brought to the interwebs is having a continuously working instance)
@@ -625,15 +691,17 @@ const api_url = (endp,params,filter=[]) => (host+escape(endp)+'?'+q(params)+(fil
 var gc_interval = 0;
 var as_interval = 50;
 var periodic_save = true;
-// you may be old but are you this old https://web.archive.org/web/*/https://twitter.com/%23!*
+// you may be old but are you this old https://web.archive.org/web/*/https://twitter.com/#!*
+// appears to redirect it to normal profile url, what even was AJAX
 log("Processing "+user_target);
 if (user_target.startsWith('@'))
 	user_target = user_target.substr(1);
 var test = {}; // collection test
 var archive = {
-	users: {},
-	tweets: test
+	users: {}
 };
+if (!INFECTIOUS)
+	archive.tweets = test;
 // (\/+(likes|retweets(\/+with_comments)?))?
 do {
 	var entrylist = null;
@@ -737,12 +805,13 @@ do {
 						error('\x1b[91mCould not get necessary information '+teststr+'\x1b[0m');
 					continue;
 				}
-				if (status.hasOwnProperty("op") && status.op.toLowerCase() !== user_target.toLowerCase())
+				if (status.hasOwnProperty("username") && status.username.toLowerCase() !== user_target.toLowerCase())
 				{
-					error("Username mismatch: "+status.op+" =/= "+user_target);
+					error("Username mismatch: "+status.username+" =/= "+user_target);
 					continue;
 				}
-				delete status.op;
+				delete status.id; // not needing right now when its in a kv based list
+				delete status.username;
 				break;
 			case 'json':
 				var res = await req.json();
@@ -786,8 +855,14 @@ do {
 					}
 					delete res.public_metrics;
 				}
-				op = (res.user ?? {}).id_str ?? op;
 				extradata = extradata ?? {};
+				if (extradata.hasOwnProperty('users'))
+				{
+					res.users = extradata.users;
+					res.users.forEach(e=>e.id_str=e.id);
+					delete extradata.users;
+				}
+				op = (res.user ?? {}).id_str ?? op;
 			//	else
 			//		log(inspect(res, 100, null, true));
 			//	log(res);
@@ -857,10 +932,12 @@ do {
 		With(user,()=>{ // WITH YOUUUUUUUUUUU
 			var user_id = BigInt(user.id_str);
 			user.captime = status.captime; // HACK!!
-			user.url = common_regex.original_url.exec(user.url).groups.target;
-			if (!archive.users.hasOwnProperty(user_id))
+			if (user.hasOwnProperty('url'))
+				user.url = common_regex.original_url.exec(user.url).groups.target;
+			var idstr = user_id.toJSON();
+			if (!archive.users.hasOwnProperty(idstr))
 			{
-				archive.users[user_id] = {
+				archive.users[idstr] = {
 					bio: {
 						handle: user_target,
 						joined: new Date(user.created_at),
@@ -868,12 +945,12 @@ do {
 						// https://youtube.com/clip/UgkxI6PH4Hgu4of44nqnpU1T8Mo31AyGTI1V
 					}
 				};
-				var bio = archive.users[user_id].bio;
+				var bio = archive.users[idstr].bio;
 				bio_props.forEach(prop=>bio[prop]=user[prop]);
 			}
 			else
 			{
-				var bio = archive.users[user_id].bio;
+				var bio = archive.users[idstr].bio;
 				bio_props.forEach(prop=>mergeSingularity(bio,user,prop,(o,p)=>[o.captime,o[p]],(o,n,p)=>{
 					var item = o[p];
 					if (Array.isArray(item))
@@ -883,7 +960,7 @@ do {
 			}
 		},()=>{
 			if (type === 'json')
-				error("user somehow missing",id,res);
+				error("user somehow missing",cap);
 		});
 		status.text = unesc(status.text);
 		cleanup(status);
@@ -891,11 +968,14 @@ do {
 		w('\x1b[35m  ['+(i+1).toString().padStart(els.length)+'/'+els+']\x1b[0m '+
 			'\x1b[33m'+type.padEnd(4)+' \x1b[36m'+(isNaN(status.date)?'MISSING DATE??':status.date.toISOString())+'\x1b[0m\r');
 		status.format = type;
+		if (INFECTIOUS && !(archive.users[op].hasOwnProperty('tweets')))
+			archive.users[op].tweets = {};
+		var output = INFECTIOUS ? archive.users[op].tweets : test;
 		var idstr = id.toJSON();
-		if (test.hasOwnProperty(idstr))
+		if (output.hasOwnProperty(idstr))
 		{
 			// compare different values between snapshots like stats
-			var old_capture = test[idstr];
+			var old_capture = output[idstr];
 			w('    got duplicate ('+wbts(ct)+'/'+id+')\r');
 			w(deduce(old_capture,status,['captime','capture','_scanners','thumb']));
 			var d = detailedDiff(old_capture,status);
@@ -904,14 +984,14 @@ do {
 			{
 				mergers[x].props.forEach(k=>{
 					if (!d.hasOwnProperty(k)) return;
-					mergeSingularity(old_capture, d, k, mergers[x].merger);
+					mergeSingularity(old_capture, d, k, mergers[x].merge);
 					delete status[k];
 				});
 			}
 			Object.assign(old_capture,status);
 		}
 		else
-			test[idstr] = status;
+			output[idstr] = status;
 		if (gc_interval++ >= 50)
 		{
 		//	log('\n'+inspect(test, 100, null, true));
@@ -920,7 +1000,7 @@ do {
 		}
 		if (periodic_save)
 		{
-			if (Object.keys(test).length % as_interval === 0)
+			if (i % as_interval === 0 && i > 0)
 				writeFileSync(user_target+"_statuses.json", dump(archive));
 		}
 	//	await sleep(100); // got a 429, or that was a false alarm and how the page was actually saved.....
@@ -933,7 +1013,48 @@ do {
 Object.keys(archive.users).forEach(why=>{
 	delete archive.users[why].bio.captime;
 });
-writeFileSync(user_target+"_statuses.json", dump(archive));
+writeFileSync(user_target+"_statuses.json",
+	key_collapse( // dementedly ffffffffffffd
+		key_collapse(
+			key_collapse(
+				key_collapse(
+					key_collapse(
+						key_collapse(
+							key_collapse(
+								key_collapse(
+									key_collapse(
+										key_collapse(
+											key_collapse(
+												key_collapse(
+													key_collapse(
+														array_collapse(dump(archive)),
+														['stats.likes','stats.rts','stats.replies']
+													),
+													['stats.likes','stats.replies']
+												),
+												['stats.likes','stats.rts']
+											),
+											['likes','rts']
+										),
+										['replyto','captime','capture']
+									),
+									['text','op','username','id','date']
+								),
+								['text','op','username']
+							),
+							['op','date','captime']
+						),
+						['date','replyto','captime']
+					),
+					['replyto','captime']
+				),
+				['date','replyto']
+			),
+			['date','captime']
+		),
+		['op','date']
+	)
+);
 
 // stupid thing is cutting off
 /*writeFileSync(user_target+"_statuses.json.xz",
