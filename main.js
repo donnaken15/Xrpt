@@ -5,7 +5,7 @@ import {extname, basename, dirname} from 'path';
 import {sleep, sleepSync} from 'bun'; // $
 import {'stringify' as q} from 'querystring';
 import {parse} from 'node-html-parser'; // one export lol, but 20 dependencies :(
-import {'unescape' as unesc} from 'he';
+import {'escape' as esc, 'unescape' as unesc} from 'he';
 import {getExtension} from 'mime-lite';
 import {inspect} from 'util';
 import {diff, detailedDiff} from 'deep-object-diff';
@@ -56,12 +56,15 @@ var loading = (Promise.all([
 		//const bc = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz  !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ';
 		function tinyint(v,m='n') // how oxymoronic
 		{
+			if (typeof v === 'number')
+				if (isNaN(v))
+					return "FIXME";
 			var _ = '', val = BigInt(v), rdx = BigInt(bc.length);
 			do { _ = bc[parseInt(val % rdx)] + _; } while (val >= rdx, val /= rdx);
 			return '\x01' + m + _; // stupid JSON has to store it as \u0001n // 
 			// and i don't want to have to intrude on actual usage of other characters
 		}
-		function expand(i,c=BigInt)
+		function expandint(i,c=BigInt)
 		{
 			var x = i.split('');
 			var y = 0;
@@ -92,7 +95,7 @@ var loading = (Promise.all([
 			dequote: function(text) {
 				if (/^["“].+["”]$/.test(text))
 				{
-					log('quoted');
+					//log('quoted');
 					text = text.slice(1,-1);
 				}
 				return text;
@@ -107,7 +110,7 @@ var loading = (Promise.all([
 			dump: j => JSON.stringify(j,null,'\t').replace(/([^\\])\\u0001/g, '$1\u0001'),
 			restore: s => JSON.parse(s.replaceAll('\x01','\\u0001'), (k,v,c) => {
 				return (typeof v==='string' && v.startsWith('\x01')) ?
-					expand(v.substring(2),{
+					expandint(v.substring(2),{
 						d: v=>new Date(parseInt(v)),
 						n: BigInt
 					}[v[1]]) : ((date_rgx.test(v) && (['date','captime','joined'].includes(k))) ? new Date(v) : v);
@@ -143,23 +146,32 @@ var loading = (Promise.all([
 			//referenced_tweets: [ { type: 'quoted', id: '1789230252218011788' } ]
 			//referenced_tweets: [ { type: 'replied_to', id: '1789773593053733304' } ]
 		], bio_props: [
-			'description', 'statuses_count', 'name', 'verified', 'url',
-			'followers_count', 'favourites_count', // "FAVOURITE" EWWWWWWW!!!!!!!!! EWWWWWWWWWWWWWWWWWWWWWW!!!!!!!!!
+			'description', 'name', 'verified', 'url', 'geo_enabled', 'location', 'pinned_tweet_id'
+		], ustats_props: [
+			'followers_count', 'following_count',
 			'listed_count', 'friends_count', // lol
-			'geo_enabled', 'location',
+			'like_count', 'favourites_count', // "FAVOURITE" EWWWWWWW!!!!!!!!! EWWWWWWWWWWWWWWWWWWWWWW!!!!!!!!!
+			'tweet_count', 'statuses_count',
+		], bio_mergers: [
+			(o,p)=>[o.captime,o[p]],
+			(o,n,p)=>{
+				var item = o[p];
+				if (Array.isArray(item))
+					item = item.slice(-1)[0][1];
+				return item !== n[p];
+			}
 		], entity_procs: {
-			urls: (o,status)=>o.toReversed().forEach(url=>{
+			urls: (o,status)=>o.filter((e,i,a)=>{
+				return i === a.findIndex(o=>(e.start===o.start&&e.end===o.end&&e.url===o.url)); // WHY
+			}).toReversed().forEach(url=>{
 				var start, end;
-				if (url.hasOwnProperty("start")) {
-					start = url.start;
-					end = url.end;
-				} else {
-					[start, end] = url.indices;
-				}
+				[start, end] = (url.hasOwnProperty("start")) ? [url.start, url.end] : url.indices;
+				//end += 'https://web.archive.org/web/00000000000000/'.length; // WHY
+				end += url.url.length - (end - start); // WHY
 				try {
 					status.text = status.text.insert(start, common_regex.original_url.exec(url.expanded_url).groups.target, end-start);
 				} catch {
-					log(status);
+					log(status, url);
 				}
 			}),
 			user_mentions: (o,status)=>{
@@ -253,14 +265,14 @@ var loading = (Promise.all([
 		}
 		function make_group(regex, name='', opt=false)
 		{
-			return new RegExp("("+(name!==''?('?<'+name.replaceAll(/[<>]/g,'\\$&')+'>'):'')+regex.source+")"+(opt?'?':''), regex.flags);
+			return new RegExp("("+(name!==''?('?<'+name.replace(/[<>]/g,'\\$&')+'>'):'')+regex.source+")"+(opt?'?':''), regex.flags);
 		}
 		const esc4rgx = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // why does everyone lie to me
 		function key_collapse(dump,adj_keys) {
 			var build = [];
 			adj_keys.forEach(k=>build.push(
 				concat_regex(make_group(/\t+/),/"/,make_group(new RegExp(esc4rgx(k))),/": /,make_group(/.+/),/$\n/gm)
-			)); // TODO: MAKE OPTIONAL TO AVOID MULTIPLE CALL HACK
+			)); // TODO: MAKE OPTIONAL TO AVOID MULTIPLE CALL HACK (...,adj_keys,passive)
 			var pattern = concat_regex(...build);
 			var res = dump;
 			var cap;
@@ -284,15 +296,16 @@ var loading = (Promise.all([
 		);
 		function array_collapse(dump) {
 			var res = dump, cap;
-			for (var i = 0; i < 2; i++) // die, regex101 doesn't have this odds not matching problem
+			var test = concat_regex(short_array);
+			// forgot i can do replace, but i need time to think about it lol
+			while ((cap = test.exec(res)) !== null)
 			{
-				while ((cap = short_array.exec(res)) !== null)
-				{
-					// want to see if this can be cancelled if the line gets too wide
-					var insert = Array.from(cap).filter((_,i)=>i>=3&&(i-3)%2===0&&_!==undefined);
-					//insert.reduce((a,b)=>a.length+b.length+2)+4+1 //asdf asdf asdf asdf asdf
-					res = res.insert(cap.index, cap[1]+'[ '+insert.join(', ')+' ]'+(cap[cap.length-1]??''), cap[0].length);
-				}
+				// want to see if this can be cancelled if the line gets too wide
+				var insert = Array.from(cap).filter((_,i)=>i>=3&&(i-3)%2===0&&_!==undefined);
+				//insert.reduce((a,b)=>a.length+b.length+2)+4+1 //asdf asdf asdf asdf asdf
+				insert = cap[1]+'[ '+insert.join(', ')+' ]'+(cap[cap.length-1]??'');
+				res = res.insert(cap.index, insert, cap[0].length);
+				test.lastIndex -= cap[0].length - insert.length; // STUPID
 			}
 			return res;
 		}
@@ -307,14 +320,45 @@ var loading = (Promise.all([
 			http_proto:		/^(https?:\/{2}\/*)(www\.)?/i,
 			archive_domain:	/web\.archive\.org\/web\//i,
 			datefmt:		[/^(\d{4})/,...(new Array(5).fill(/(\d{2})/)),/$/],
-			t_co:			['http_proto',/t\.co\/[A-Za-z0-9]/i],
+			t_co:			['http_proto',/t\.co\/[A-Z0-9]+/i],
 			capture_url:	['http_proto','archive_domain','datefmt',/((i[mf]|oe)_)?\//],
 			profile_url:	['http_proto',/twitter\.+com\/+(%23!)?[A-Z0-9_]+/i],
-			status_filter:	['profile_url',/\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i],
+			status_url:		['profile_url',/\/+status\/+(?<status>\d+)(?!\/+(photo|video))(\/*|\?.*)$/i],
+			status_archive:	['capture_url','status_url'],
 			excks:			['capture_url','http_proto',/x\.com/i],
 		});
 		common_regex.original_url = concat_regex(make_group(common_regex.capture_url,'capture',true),/(?<target>.+)$/i);
-		return { common_regex, concat_regex, make_group, key_collapse, array_collapse };
+		async function expand(url)
+		{
+			// doesn't matter what the destination or its status is, just get the URL it points to
+			if (!common_regex.t_co.test(url))
+				return url;
+			var req = await fetch(url, {
+				method: "HEAD",
+				redirect: "manual"
+			});
+			if (req.statusCode >= 400)
+			{
+				error("Failed request "+url);
+				return url;
+			}
+			return req.headers.get("location");
+		}
+		async function uncloak(text)
+		{
+			var cap, res = text, test = concat_regex(
+				make_group(concat_regex(/*HACK*//(?:)/,common_regex.capture_url),'capture',true),
+				make_group(concat_regex(/*HACK*//(?:)/,common_regex.t_co),'target'), /(?:)/gmi);
+			while ((cap = test.exec(res)) !== null)
+			{
+				var repl = await expand(cap[0]);
+				res = res.insert(cap.index, repl, cap[0].length);
+				test.lastIndex -= cap[0].length - repl.length;
+				// make function just for async stuff like this or whatever
+			}
+			return res;
+		}
+		return { common_regex, concat_regex, make_group, key_collapse, array_collapse, expand, uncloak };
 	})(),
 	(async()=>{
 		const selector_bases = {
@@ -341,6 +385,7 @@ var loading = (Promise.all([
 				select: 'meta[property="'+key.replaceAll('"','\\"')+'"]',
 				value: o=>dequote(o.getAttribute('content'))
 			}),
+			god_help: e=>unesc(e.innerText),
 			stupid_integer: a => o => BigInt(o.getAttribute(a)), // ACTUAL AUTISM
 			hate_wm: o=>(o._wm_href!==undefined?o._wm_href:o.getAttribute('href'))
 		}, property_scanners = {
@@ -369,6 +414,27 @@ var loading = (Promise.all([
 					value: selector_bases.stupid_integer('data-item-id')
 				},
 			],
+			media: [
+				{
+					select: [selector_bases.bs4_tweet, "div.AdaptiveMedia-container"],
+					value: async (c,id)=>{
+						var ml = Array.from(c.querySelectorAll('img')).map(e=>({
+							type: 'photo',
+							url: e._attrs.src,
+							alt: e.getAttribute('alt')
+						}));
+						if (c.querySelector('.AdaptiveMedia-videoContainer') !== null)
+						{
+							var v = await fetch(ns+'0js_/https://api.twitter.com/1.1/videos/tweet/config/'+id+'.json');
+							if (v.ok)
+							{
+								v = v.json();
+								ml.push(v);
+							}
+						}
+					}
+				},
+			],
 			op: [
 				{ select: selector_bases.bs4_tweet, value: selector_bases.stupid_integer('data-user-id') },
 				selector_bases.hate_this_site(BigInt, 'div[itemprop="citation"]', 'meta[itemprop="identifier"]'), // ??????
@@ -392,6 +458,14 @@ var loading = (Promise.all([
 					},
 					selector_bases.hate_this_site(p=>new Date(p), 'meta[itemprop="datePublished"]'),
 				]
+			},
+			"stats.liked_by": {
+				select: [ selector_bases.bs4_tweet, 'ul.stats', 'li.avatar-row' ],
+				value: e=>Array.from(e.querySelectorAll('a').map(i=>({
+					id: BigInt(i.getAttribute('data-user-id')),
+					name:i.getAttribute('original-title'),
+					handle:/\/([A-Z0-9_]+)$/i.exec(i.getAttribute('href'))[1]
+				})))
 			},
 			"stats.likes": [
 				selector_bases.bs4_stat_sel('favorites'),
@@ -422,13 +496,15 @@ var loading = (Promise.all([
 					select: selector_bases.bs4_tweet,
 					value: o=>{
 						var val = o.getAttribute('data-conversation-id');
+						if (o.getAttribute('data-is-reply-to') === 'true')
+							return;
 						if (val === o.getAttribute('data-tweet-id')) // god help
 							return null;
 						// https://web.archive.org/web/20190921143748/https://twitter.com/322ahsiws/status/1170006750558412801
 						return isNaN(val) || val === null ? null : BigInt(val);
 					}
 				},
-				selector_bases.hate_this_site(p=>BigInt(common_regex.status_filter.exec(p).groups.status), 'meta[itemprop="isPartOf"]'),
+				selector_bases.hate_this_site(p=>BigInt(common_regex.status_archive.exec(p).groups.status), 'meta[itemprop="isPartOf"]'),
 			],
 			captime: [
 				{ // need to get this some way and not have to rely on the inserted wb toolbar
@@ -470,9 +546,61 @@ var loading = (Promise.all([
 					selector_bases.meta_tag("og:url"),
 				]
 			},
-			thumb: [ selector_bases.meta_tag("og:image") ],
-		};
-		return { selector_bases, property_scanners };
+			thumb: [ selector_bases.meta_tag("og:image") ], // TODO: don't write if matching pfp
+		}, user_scanners = {
+			id_str: [
+				{
+					select: selector_bases.bs4_tweet,
+					value: 'data-user-id'
+				},
+				selector_bases.hate_this_site(BigInt, 'div[itemprop="author"]', 'meta[itemprop="identifier"]')
+			],
+			screen_name: [
+				{
+					select: selector_bases.bs4_tweet,
+					value: 'data-screen-name'
+				},
+				selector_bases.hate_this_site(placebo, 'div[itemprop="author"]', 'meta[itemprop="additionalName"]')
+			],
+		}, bio_scanners = { // why
+			name: [
+				{
+					select: ['#page-container', '.ProfileHeaderCard', '.ProfileHeaderCard-nameLink'],
+					has: 'a.PermalinkProfile-overlay[href$="%i"]',
+					value: selector_bases.god_help
+				},
+				selector_bases.hate_this_site(placebo, 'div[itemprop="author"]', 'meta[itemprop="givenName"]')
+			],
+			description: {
+				select: ['#page-container', '.ProfileHeaderCard', '.ProfileHeaderCard-bio'],
+				has: 'a.PermalinkProfile-overlay[href$="%i"]',
+				value: selector_bases.god_help
+			},
+			location: {
+				select: ['#page-container', '.ProfileHeaderCard', '.ProfileHeaderCard-location', '.ProfileHeaderCard-locationText'],
+				has: 'a.PermalinkProfile-overlay[href$="%i"]',
+				value: selector_bases.god_help
+			},
+			url: {
+				select: ['#page-container', '.ProfileHeaderCard', '.ProfileHeaderCard-url', '.ProfileHeaderCard-urlText', '.u-textUserColor'],
+				has: 'a.PermalinkProfile-overlay[href$="%i"]',
+				value: 'title'
+			},
+			created_at: {
+				select: ['#page-container', '.ProfileHeaderCard', '.ProfileHeaderCard-joinDate', '.ProfileHeaderCard-joinDateText'],
+				has: 'a.PermalinkProfile-overlay[href$="%i"]',
+				value: e=>{
+					return new Date(Array.from(/(?<time>^\d+[:\.]\d+(?: [AP]M)?) - (?<date>.+)/i.exec(e._rawAttrs.title)).slice(1).reverse().join(' '));
+				}
+				// 3:15 PM - 23 Jun 2014
+			},
+			//profile_background_color: {
+			//	select: ['#page-container', '.ProfileHeaderCard', '.ProfileHeaderCard-nameLink'],
+			//	has: 'a.PermalinkProfile-overlay[href$="%i"]',
+			//	value: e=>"#"+(Array.from((/rgb\((\d{1,3}),(\d{1,3}),(\d{1,3})\)/).exec(window.getComputedStyle/*<-- FIND EQUIVALENT*/(e).color)).slice(1).map(e=>e.toString(16).padStart(2,'0')))
+			//},
+		}; 
+		return { selector_bases, property_scanners, user_scanners, bio_scanners };
 	})(),
 	(async()=>{
 		const node_props = [
@@ -480,13 +608,15 @@ var loading = (Promise.all([
 			"innerHTML",
 			"innerText",
 		];
-		function scrape(doc, scanner, id, bail_if_missing=[]) {
+		async function scrape(doc, scanner, id, bail_if_missing=[]) {
 			var builder = {};
 			var scanners = {};
 			var no_hope = false;
 			for (var key in scanner)
 			{
 				var q = scanner[key], sel = null, acc = null, found = false, worked = null;
+				if (q.hasOwnProperty('select') && q.hasOwnProperty('value'))
+					q = [ q ];
 				if (Array.isArray(q))
 					q = { tree: q };
 				for (var i = 0; i < q.tree.length; i++)
@@ -538,7 +668,10 @@ var loading = (Promise.all([
 					no_hope = true;
 				if (!q.important && !found)
 					continue;
-				key.split('.').forEach((k,x,c)=>{
+				var c = key.split('.');
+				for (var x = 0; x < c.length; x++)
+				{
+					var k = c[x];
 					if (x<c.length-1)
 					{
 						if (!desc.hasOwnProperty(k))
@@ -548,9 +681,12 @@ var loading = (Promise.all([
 					else
 					{
 						try {
-							var content = (!found ? ("MISSING") : (typeof acc === 'function' ? acc(sel) : sel[acc]));
+							var content = (!found ? ("MISSING") : (typeof acc === 'function' ? await acc(sel,id) : sel[acc]));
 							if (found && LOG_SCANNERS)
-								scanners[key] = worked; // log which selector worked first
+								scanners[key] = {
+									worked,
+									content
+								}; // log which selector worked first
 							if (typeof content === 'string')
 								content = content.trim();
 							desc[k] = content;
@@ -561,17 +697,23 @@ var loading = (Promise.all([
 							error(q.tree[worked]);
 						}
 					}
-				});
+				}
 			}
 			if (LOG_SCANNERS)
 			{
-				if (false)
+				if (true)
 				for (var i in scanners) // die a-gnostics
 				{
-					var test = scanner[i].tree;
+					var test = scanner[i];
+					if (test.hasOwnProperty('select') && test.hasOwnProperty('value'))
+						test = [ test ];
+					if (Array.isArray(test))
+						test = { tree: test };
+					test = test.tree;
 					scanners[i] = {
-						worked_index: scanners[i],
-						worked: test[scanners[i]].select,
+						content: scanners[i].content,
+						worked_index: scanners[i].worked,
+						worked: test[scanners[i].worked].select,
 						last: test.length-1
 					};
 				}
@@ -646,17 +788,17 @@ var loading = (Promise.all([
 		*	@param {function} Do Runs if object isn't null
 		*	@param {function} Else Runs if object is null
 		*/
-		With: function(Obj,Do,Else=()=>{}) {
+		With: async function(Obj,Do,Else=()=>{}) {
 			if (Obj === null ||
 				Obj === undefined ||
 				typeof Obj === 'undefined')
-				Else(Obj);
+				return await Else(Obj);
 			else
-				Do(Obj);
+				return await Do(Obj);
 		}, mergers: [
-			{ props: ['stats','_scanners'], merger: (o,p) => ({_time: o.captime, /*_cap: o.capture,*/ ...o[p]}) },
+			{ props: ['stats','_scanners'], merger: (o,p) => ({_time: o.date ?? o.captime, /*_cap: o.capture,*/ ...o[p]}) },
 			{ props: ['capture','captime'], merger: (o,p) => o[p] },
-			{ props: ['format','replyto'], merger: (o,p) => [o.captime, o[p]] },
+			{ props: ['format','replyto'], merger: (o,p) => [o.date ?? o.captime, o[p]] },
 		]
 	}))()
 ])).then(r=>{
@@ -732,11 +874,11 @@ do {
 	log("Number of captures got: "+(entrylist.length-1));
 	log("Sorting...");
 	entrylist = csvf2json(entrylist).
-		filter(e=>common_regex.status_filter.test(e.original)).filter(e=>!no_errors.test(e.statuscode)). // stupid
+		filter(e=>common_regex.status_url.test(e.original)).filter(e=>!no_errors.test(e.statuscode)). // stupid
 	//	filter((e,i,a)=>a.findIndex(o=>Object.keys(diff(e,o)).length===0)===i). // getting exact duplicates
 		sort((a,b)=>{ // why https://stackoverflow.com/a/65435486
-			a=BigInt(common_regex.status_filter.exec(a.original).groups.status);
-			b=BigInt(common_regex.status_filter.exec(b.original).groups.status);
+			a=BigInt(common_regex.status_url.exec(a.original).groups.status);
+			b=BigInt(common_regex.status_url.exec(b.original).groups.status);
 			if (a>b) return 1; else if (a<b) return -1; else return 0;
 		}).sort((a,b)=>a.timestamp.getTime()-b.timestamp.getTime());
 	
@@ -762,13 +904,14 @@ do {
 			continue;
 		}
 		var type = getExtension(req.headers.get('content-type'));
-		var id = BigInt(common_regex.status_filter.exec(entrylist[i].original).groups.status);
+		var id = BigInt(common_regex.status_url.exec(entrylist[i].original).groups.status);
 		// 2024-01-01T00:00:00.000Z
 		var status = null;
 		var user = null;
 		
 		if (!req.ok)
 		{
+			// has json (redirect), wtf????: 20240516063915/ptr__WESLEY/status/1790994930917159079
 			error('Failed request (status '+teststr+'): '+req.status+' '+req.statusText+'');
 			if (LOG_HTML_RES && /^html?$/i.test(type))
 				log(req);
@@ -787,12 +930,15 @@ do {
 				// hmm https://bun.sh/docs/runtime/env#configuring-bun
 				var doc = parse(await req.text());
 				doc.querySelectorAll('.u-hidden').forEach(e=>e.remove());
-				status = scrape(doc, property_scanners, id, ['text']);
+				doc.querySelectorAll('.Emoji--forText').forEach(e=>e.replaceWith(parse('<span>'+esc(e.getAttribute('alt'))+'</span>')));
+				status = await scrape(doc, property_scanners, id, ['text']);
 			//	status.id = BigInt(status.id);
 			//	user = scrape(doc, user_scanners, id, []);
 				// need to find a way to skip over the anonymously scraped page captures
 				// that got destroyed by javascript on the twitter domain
-				if (status === null || (status.hasOwnProperty('text') && status.text === ''))
+				if (status === null || 
+					(status.hasOwnProperty('text') && status.text === '' &&
+					(status.media === null || (Array.isArray(status.media) && status.media.length < 1))))
 				{
 					if (common_regex.excks.test(req.url))
 						error('\x1b[91mX.COM REDIRECT, CAN\'T USE!!! '+teststr+'\x1b[0m');
@@ -802,7 +948,11 @@ do {
 					//	error(doc.querySelector('div[aria-label="Loading…"]'));
 					}
 					else
+					{
 						error('\x1b[91mCould not get necessary information '+teststr+'\x1b[0m');
+						error(status);
+					}
+					// why: https://web.archive.org/web/20220513215236/https://twitter.com/ptr__WESLEY/status/1525232543104114700
 					continue;
 				}
 				if (status.hasOwnProperty("username") && status.username.toLowerCase() !== user_target.toLowerCase())
@@ -810,8 +960,12 @@ do {
 					error("Username mismatch: "+status.username+" =/= "+user_target);
 					continue;
 				}
+				user = {
+					...(await scrape(doc, user_scanners, id)),
+					bio: await scrape(doc, bio_scanners, user_target) // HACK
+				};
 				delete status.id; // not needing right now when its in a kv based list
-				delete status.username;
+				delete status.username; // BLOOOOOOOT
 				break;
 			case 'json':
 				var res = await req.json();
@@ -906,8 +1060,9 @@ do {
 					if (extradata.hasOwnProperty("media"))
 					{
 						if (!status.hasOwnProperty("media"))
-							status.media = [];
-						status.media.push(extradata.media);
+							status.media = extradata.media;
+						else
+							error('extra media data', status.media);
 					}
 				}
 				var missed_something = false;
@@ -929,42 +1084,60 @@ do {
 				error("unknown type from status "+id+": "+type);
 				continue;
 		}
-		With(user,()=>{ // WITH YOUUUUUUUUUUU
+	//	log(cap);
+	//	log(user);
+		await With(user,async()=>{ // WITH YOUUUUUUUUUUU
 			var user_id = BigInt(user.id_str);
 			user.captime = status.captime; // HACK!!
-			if (user.hasOwnProperty('url'))
-				user.url = common_regex.original_url.exec(user.url).groups.target;
+			if (user.hasOwnProperty('url') && user.url !== null)
+				user.url = await expand(common_regex.original_url.exec(user.url).groups.target);
+			if (user.hasOwnProperty('public_metrics'))
+				user = {...user, ...user.public_metrics};
+			delete user.public_metrics;
 			var idstr = user_id.toJSON();
 			if (!archive.users.hasOwnProperty(idstr))
 			{
 				archive.users[idstr] = {
+					handle: user_target,
 					bio: {
-						handle: user_target,
-						joined: new Date(user.created_at),
+						joined: user.hasOwnProperty('created_at') ? new Date(user.created_at) : null,
 						captime: user.captime, // HACK!!
 						// https://youtube.com/clip/UgkxI6PH4Hgu4of44nqnpU1T8Mo31AyGTI1V
-					}
+					}, stats: {captime: user.captime}
 				};
 				var bio = archive.users[idstr].bio;
-				bio_props.forEach(prop=>bio[prop]=user[prop]);
+				if (isNaN(bio.captime))
+					delete bio.captime;
+				bio_props.forEach(prop=>{
+					if (user.hasOwnProperty(prop))
+						bio[prop]=user[prop];
+				});
+				var stats = archive.users[idstr].stats;
+				var rename = { // WHY, YOU LOSERS NEED TO FIGURE OUT HOW TO STANDARDIZE THIS @#%^#!~!!!!!!!!!!!!
+					favourites_count: 'like_count', // better names though
+					statuses_count: 'tweet_count'
+				};
+				for (var k in rename)
+					user[rename[k]] = user[k];
+				ustats_props.forEach(prop=>{
+					if (user.hasOwnProperty(prop))
+						stats[prop]=user[prop];
+				});
 			}
 			else
 			{
 				var bio = archive.users[idstr].bio;
-				bio_props.forEach(prop=>mergeSingularity(bio,user,prop,(o,p)=>[o.captime,o[p]],(o,n,p)=>{
-					var item = o[p];
-					if (Array.isArray(item))
-						item = item.slice(-1)[0][1];
-					return item !== n[p];
-				}));
+				bio_props.forEach(prop=>mergeSingularity(bio,user,prop,...bio_mergers));
+				var stats = archive.users[idstr].stats;
+				ustats_props.forEach(prop=>mergeSingularity(stats,user,prop,...bio_mergers));
+				// collapse stats block with one line keys
 			}
 		},()=>{
 			if (type === 'json')
 				error("user somehow missing",cap);
 		});
-		status.text = unesc(status.text);
+		status.text = await uncloak(unesc(status.text));
 		cleanup(status);
-
 		w('\x1b[35m  ['+(i+1).toString().padStart(els.length)+'/'+els+']\x1b[0m '+
 			'\x1b[33m'+type.padEnd(4)+' \x1b[36m'+(isNaN(status.date)?'MISSING DATE??':status.date.toISOString())+'\x1b[0m\r');
 		status.format = type;
@@ -977,14 +1150,14 @@ do {
 			// compare different values between snapshots like stats
 			var old_capture = output[idstr];
 			w('    got duplicate ('+wbts(ct)+'/'+id+')\r');
-			w(deduce(old_capture,status,['captime','capture','_scanners','thumb']));
+			//w(deduce(old_capture,status,['captime','capture','_scanners','thumb']));
 			var d = detailedDiff(old_capture,status);
 			d = { ...(d.added??{}), ...(d.updated??{}) };
 			for (var x in mergers) // works out for arrays and objects so merger names are optional
 			{
 				mergers[x].props.forEach(k=>{
 					if (!d.hasOwnProperty(k)) return;
-					mergeSingularity(old_capture, d, k, mergers[x].merge);
+					mergeSingularity(old_capture, d, k, mergers[x].merger);
 					delete status[k];
 				});
 			}
@@ -1001,7 +1174,10 @@ do {
 		if (periodic_save)
 		{
 			if (i % as_interval === 0 && i > 0)
+			{
+				//log(inspect(archive, 100, null, true));
 				writeFileSync(user_target+"_statuses.json", dump(archive));
+			}
 		}
 	//	await sleep(100); // got a 429, or that was a false alarm and how the page was actually saved.....
 	}
@@ -1012,49 +1188,53 @@ do {
 //writeFileSync("test.xz", await compress(Buffer(64), {check:lzma.CHECK_SHA256, preset:9, synchronous:true, dict_size: 1024*1024*128, blockSize:1024*1024*64}));
 Object.keys(archive.users).forEach(why=>{
 	delete archive.users[why].bio.captime;
+	delete archive.users[why].stats.captime;
 });
-writeFileSync(user_target+"_statuses.json",
-	key_collapse( // dementedly ffffffffffffd
-		key_collapse(
-			key_collapse(
-				key_collapse(
-					key_collapse(
-						key_collapse(
-							key_collapse(
-								key_collapse(
-									key_collapse(
-										key_collapse(
-											key_collapse(
-												key_collapse(
-													key_collapse(
-														array_collapse(dump(archive)),
-														['stats.likes','stats.rts','stats.replies']
-													),
-													['stats.likes','stats.replies']
-												),
-												['stats.likes','stats.rts']
-											),
-											['likes','rts']
-										),
-										['replyto','captime','capture']
-									),
-									['text','op','username','id','date']
-								),
-								['text','op','username']
-							),
-							['op','date','captime']
-						),
-						['date','replyto','captime']
-					),
-					['replyto','captime']
-				),
-				['date','replyto']
-			),
-			['date','captime']
-		),
+//log(inspect(archive,100,null,true));
+{
+	var test = array_collapse(dump(archive));
+	[ // dumb
+		['duration_ms','height','public_metrics'],
+		['stats.likes','stats.rts','stats.replies'],
+		['stats.likes','stats.replies'],
+		['stats.likes','stats.rts'],
+		['_time','likes','rts','replies'],
+		['_time','likes','replies'],
+		['_time','likes','rts'],
+		['_time','likes'],
+		['likes','rts','replies'],
+		['likes','replies'],
+		['likes','rts'],
+		['replyto','captime','capture'],
+		['text','media','op','username'],
+		['text','op','username','id','date'],
+		['text','op','username'],
+		['op','date','stats'],
+		['op','date','text'],
+		['op','date','captime'],
+		['date','replyto','captime','format'],
+		['date','replyto','captime'],
+		['replyto','captime','format'],
+		['replyto','captime','media'],
+		['replyto','lang','captime','media'],
+		['replyto','lang','captime','format'],
+		['replyto','lang','captime'],
+		['replyto','captime'],
+		['replyto','stats'],
+		['date','replyto'],
+		['date','captime'],
+		['lang','captime','maybesens','media','format'],
+		['captime','maybesens','media','format'],
+		['captime','maybesens','format'],
+		['captime','canreply','format'],
+		['captime','format'],
+		['captime','media','format'],
+		['captime','format'],
+		['captime','media'],
 		['op','date']
-	)
-);
+	].forEach(c=>test=key_collapse(test,c));
+	writeFileSync(user_target+"_statuses.json",test);
+}
 
 // stupid thing is cutting off
 /*writeFileSync(user_target+"_statuses.json.xz",
