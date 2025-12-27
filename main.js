@@ -45,6 +45,7 @@ function map(c=(v,k,o)=>v,_this) {
 }
 const placebo = p => p;
 const format = (str, ...params) => String(str).replace(/(((?!%%)(.)|^)%)([1-9][0-9]*)/g,(...cap)=>cap[2]+params[parseInt(cap[4]-1)]);
+const stktrc = () => new Error().stack.replace(/.+\n/mi,'').replace(/^\s+at\s+/gmi,'');
 // couldn't get %0 working, unless i messed something up >:(
 var loading = (Promise.all([
 	(async()=>{
@@ -58,7 +59,7 @@ var loading = (Promise.all([
 		{
 			if (typeof v === 'number')
 				if (isNaN(v))
-					return "FIXME";
+					return "FIXME<"+String(m)+">:"+String(v)+"###\n"+stktrc();
 			var _ = '', val = BigInt(v), rdx = BigInt(bc.length);
 			do { _ = bc[parseInt(val % rdx)] + _; } while (val >= rdx, val /= rdx);
 			return '\x01' + m + _; // stupid JSON has to store it as \u0001n // 
@@ -66,9 +67,7 @@ var loading = (Promise.all([
 		}
 		function expandint(i,c=BigInt)
 		{
-			var x = i.split('');
-			var y = 0;
-			var z = BigInt(0);
+			var x = i.split(''), y = 0, z = BigInt(0);
 			while (x.length > 0)
 			{
 				z += BigInt(bc.indexOf(x.pop()))*(BigInt(bc.length)**BigInt(y));
@@ -78,15 +77,19 @@ var loading = (Promise.all([
 		}
 		const date_rgx = /^(?<Y>\d{4})\-(?<M>\d{2})-(?<D>\d{2})T(?<h>\d{2}):(?<m>\d{2}):(?<s>\d{2}\.\d{2})Z$/;
 		Date.prototype.toString = Date.prototype.toLocaleString;
-		Date.prototype.toJSON = function() {
-			return tinyint(this.getTime(),this.JSON_MARKER);
+		Date.prototype.toJSON = function() { return tinyint(this.getTime(),this.JSON_MARKER); };
+		BigInt.prototype.toJSON = function() { return tinyint(this,this.JSON_MARKER); };
+		String.prototype.insert = function(pos,text,erase=0) { // make compatible with array? for whatever reason, because im crazy
+			assert(!isNaN(pos)&&!isNaN(erase)&&erase>=0,"invalid arguments: "+inspect({pos,text,erase},0,null,true));
+			return [ this.slice(0,Number(pos)), text, this.slice(pos+erase) ].join('');
 		};
-		BigInt.prototype.toJSON = function() {
-			return tinyint(this,this.JSON_MARKER);
-		};
-		String.prototype.insert = function(pos,text,erase=0) {
-			return [ this.slice(0,pos), text, this.slice(pos+erase) ].join('');
-		};
+		Object.defineProperty(Array.prototype, 'decimate', {
+			value: (String.prototype.decimate = function(...idxs) {
+				var i = 0, why = idxs.filter((x,y,a)=>y===a.indexOf(x)).sort((a,b)=>a-b).map(e=>this.slice(i,i=e));
+				why.push(this.slice(i));
+				return why.filter(s=>s.length>0);
+			})
+		});
 		return {
 			assert: (o,m="Object not valid.") => { // when integrating flow, use import instead
 				if (typeof o === 'undefined' || o === undefined || o === null || o === false)
@@ -108,13 +111,10 @@ var loading = (Promise.all([
 				1900+d8.getYear(), d8.getMonth()+1, ...(['Date','Hours','Minutes','Seconds'].map(s=>d8['get'+s]()))
 			].map(s=>s.toString().padStart(2,'0')).join(''),
 			dump: j => JSON.stringify(j,null,'\t').replace(/([^\\])\\u0001/g, '$1\u0001'),
-			restore: s => JSON.parse(s.replaceAll('\x01','\\u0001'), (k,v,c) => {
-				return (typeof v==='string' && v.startsWith('\x01')) ?
-					expandint(v.substring(2),{
-						d: v=>new Date(parseInt(v)),
-						n: BigInt
-					}[v[1]]) : ((date_rgx.test(v) && (['date','captime','joined'].includes(k))) ? new Date(v) : v);
-			})
+			restore: s => JSON.parse(s.replaceAll('\x01','\\u0001'),
+				(k,v,c) => ((typeof v==='string' && v.startsWith('\x01')) ?
+					expandint(v.substring(2),{ d: v=>new Date(parseInt(v)), n: BigInt }[v[1]]) :
+					((date_rgx.test(v) && (['date','captime','joined'].includes(k))) ? new Date(v) : v)))
 		};
 	})(),
 	(async()=>({
@@ -285,7 +285,9 @@ var loading = (Promise.all([
 				// turn this ^ into single line using
 				// var insert = Array.from(cap).filter((_,i)=>i>=2&&(i-2)%3===0&&_!==undefined);
 				// and map
-				res = res.insert(cap.index, cap[1]+insert.join(' ')+'\n', cap[0].length);
+				insert = cap[1]+insert.join(' ')+'\n';
+				res = res.insert(cap.index, insert, cap[0].length);
+				pattern.lastIndex -= cap[0].length - insert.length;
 			}
 			return res;
 		}
@@ -333,16 +335,21 @@ var loading = (Promise.all([
 			// doesn't matter what the destination or its status is, just get the URL it points to
 			if (!common_regex.t_co.test(url))
 				return url;
-			var req = await fetch(url, {
-				method: "HEAD",
-				redirect: "manual"
-			});
-			if (req.statusCode >= 400)
-			{
-				error("Failed request "+url);
+			try {
+				var req = await fetch(url, {
+					method: "HEAD",
+					redirect: "manual"
+				});
+				if (req.statusCode >= 400)
+				{
+					error("Failed request "+url);
+					return url;
+				}
+				return req.headers.get("location");
+			} catch(e) {
+				error(e);
 				return url;
 			}
-			return req.headers.get("location");
 		}
 		async function uncloak(text)
 		{
@@ -352,12 +359,19 @@ var loading = (Promise.all([
 			while ((cap = test.exec(res)) !== null)
 			{
 				var repl = await expand(cap[0]);
+				if (repl === null)
+				{
+					error(cap[0]);
+					error(repl);
+					continue;
+				}
 				res = res.insert(cap.index, repl, cap[0].length);
 				test.lastIndex -= cap[0].length - repl.length;
 				// make function just for async stuff like this or whatever
 			}
 			return res;
 		}
+		// do bracket_collapse, because crazy
 		return { common_regex, concat_regex, make_group, key_collapse, array_collapse, expand, uncloak };
 	})(),
 	(async()=>{
@@ -769,7 +783,7 @@ var loading = (Promise.all([
 		*	@param {object} old_obj Object with old properties
 		*	@param {object} new_obj Object with new properties
 		*	@param {*} prop Property to merge
-		*	@param {function(object, *):any} format Value formatter
+		*	@param {function(object,*):any} format Value formatter
 		*	@param {function(object,object,*):boolean} do_if Conditional
 		*	@returns {void}
 		*/
@@ -791,7 +805,8 @@ var loading = (Promise.all([
 		With: async function(Obj,Do,Else=()=>{}) {
 			if (Obj === null ||
 				Obj === undefined ||
-				typeof Obj === 'undefined')
+				typeof Obj === 'undefined' ||
+				(typeof Obj === 'object' && Object.keys(Obj).length === 0)) // DIE DIE DIE DIE DIE DIE DIE DIE
 				return await Else(Obj);
 			else
 				return await Do(Obj);
@@ -808,7 +823,8 @@ var loading = (Promise.all([
 var LOG_SCANNERS = Bun.env.LOG_SCANNERS==='1';
 var LOG_HTML_RES = Bun.env.LOG_HTML_RES==='1';
 var INFECTIOUS = Bun.env.INFECTIOUS==='1';
-// (save tweets not belonging to the target user in the captures), check /i/status in the loop
+// (save tweets not belonging to the target user in the captures), check /i/status in the loop (totally good idea, but i was probably thinking using existing ids)
+// ===2, crawl visible user profiles too?
 
 // for 2015 timeline: Array.from(document.querySelectorAll('#timeline #stream-items-id .tweet.original-tweet')).map(e=>e.getAttribute('data-tweet-id'))
 // should've also been doing same-user replies because they could also not be captured as permalinks
@@ -886,10 +902,11 @@ do {
 	for (var i = 0; i < entrylist.length; i++)
 	{
 		var	req, /* forgot to apply timestamp value to the capture url, uhhhh */
-			cap = ns+wbts(entrylist[i].timestamp)+"js_/"+entrylist[i].original,
+			cap = ns+wbts(entrylist[i].timestamp)+"id_/"+entrylist[i].original,
 			// I HATE THIS STUPID WEBSITE
 			// https://wiki.archiveteam.org/index.php/Internet_Archive#:~:text=id_%20Identity%20%2D%20perform,toolbar%20upon%20loading.
 			// id_ doesn't transform original links to have WM prefix
+			// NOW js_ IS PUTTING JAVASCRIPT TRASH AT THE TOP OF THE FILE
 			ct = new Date(
 				req.headers.get("x-archive-orig-last-modified") ??
 				req.headers.get("x-archive-orig-date") ??
@@ -961,14 +978,30 @@ do {
 					continue;
 				}
 				user = {
-					...(await scrape(doc, user_scanners, id)),
+					...(await scrape(doc, user_scanners, id, ['id_str'])),
 					bio: await scrape(doc, bio_scanners, user_target) // HACK
 				};
+				if (LOG_SCANNERS)
+				{
+					status._scanners.user = user._scanners;
+					status._scanners.user.bio = user.bio._scanners;
+				}
+				user = { ...user, ...user.bio };
+				cleanup(user);
+				delete user.bio;
+				// WHY WON'T IT SET TO NULL WHEN Object.keys(user) === 0?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!
 				delete status.id; // not needing right now when its in a kv based list
 				delete status.username; // BLOOOOOOOT
 				break;
 			case 'json':
-				var res = await req.json();
+				var res = null;
+				try {
+					res = await req.json();
+				} catch (ex) {
+					error(ex);
+					error(await (await fetch(cap)).text());
+					continue;
+				}
 				if (res.hasOwnProperty('retweeted_status'))
 				{
 					error("Retweet: "+res.id_str+", skipping");
@@ -1086,6 +1119,7 @@ do {
 		}
 	//	log(cap);
 	//	log(user);
+	try {
 		await With(user,async()=>{ // WITH YOUUUUUUUUUUU
 			var user_id = BigInt(user.id_str);
 			user.captime = status.captime; // HACK!!
@@ -1093,11 +1127,16 @@ do {
 				user.url = await expand(common_regex.original_url.exec(user.url).groups.target);
 			if (user.hasOwnProperty('public_metrics'))
 				user = {...user, ...user.public_metrics};
+			if (user.hasOwnProperty('pinned_tweet_id'))
+			{
+				user.pinned_tweet = BigInt(user.pinned_tweet_id);
+				delete user.pinned_tweet_id;
+			}
 			delete user.public_metrics;
 			var idstr = user_id.toJSON();
 			if (!archive.users.hasOwnProperty(idstr))
 			{
-				archive.users[idstr] = {
+				var new_user = archive.users[idstr] = {
 					handle: user_target,
 					bio: {
 						joined: user.hasOwnProperty('created_at') ? new Date(user.created_at) : null,
@@ -1105,37 +1144,39 @@ do {
 						// https://youtube.com/clip/UgkxI6PH4Hgu4of44nqnpU1T8Mo31AyGTI1V
 					}, stats: {captime: user.captime}
 				};
-				var bio = archive.users[idstr].bio;
-				if (isNaN(bio.captime))
-					delete bio.captime;
+				if (isNaN(new_user.bio.captime))
+					delete new_user.bio.captime;
 				bio_props.forEach(prop=>{
 					if (user.hasOwnProperty(prop))
-						bio[prop]=user[prop];
+						new_user.bio[prop]=user[prop];
 				});
-				var stats = archive.users[idstr].stats;
 				var rename = { // WHY, YOU LOSERS NEED TO FIGURE OUT HOW TO STANDARDIZE THIS @#%^#!~!!!!!!!!!!!!
 					favourites_count: 'like_count', // better names though
 					statuses_count: 'tweet_count'
 				};
 				for (var k in rename)
-					user[rename[k]] = user[k];
+					if (user.hasOwnProperty(k))
+						user[rename[k]] = user[k];
 				ustats_props.forEach(prop=>{
 					if (user.hasOwnProperty(prop))
-						stats[prop]=user[prop];
+						new_user.stats[prop]=user[prop];
 				});
 			}
 			else
 			{
-				var bio = archive.users[idstr].bio;
-				bio_props.forEach(prop=>mergeSingularity(bio,user,prop,...bio_mergers));
-				var stats = archive.users[idstr].stats;
-				ustats_props.forEach(prop=>mergeSingularity(stats,user,prop,...bio_mergers));
+				bio_props.forEach(prop=>mergeSingularity(archive.users[idstr].bio,user,prop,...bio_mergers));
+				ustats_props.forEach(prop=>mergeSingularity(archive.users[idstr].stats,user,prop,...bio_mergers));
 				// collapse stats block with one line keys
 			}
 		},()=>{
 			if (type === 'json')
 				error("user somehow missing",cap);
 		});
+	} catch (e) {
+		error(e);
+		error(user);
+		error(Object.keys(user).length);
+	}
 		status.text = await uncloak(unesc(status.text));
 		cleanup(status);
 		w('\x1b[35m  ['+(i+1).toString().padStart(els.length)+'/'+els+']\x1b[0m '+
@@ -1192,7 +1233,9 @@ Object.keys(archive.users).forEach(why=>{
 });
 //log(inspect(archive,100,null,true));
 {
-	var test = array_collapse(dump(archive));
+	var test = dump(archive);
+	writeFileSync(user_target+"_statuses.json",test);
+	test = array_collapse(test);
 	[ // dumb
 		['duration_ms','height','public_metrics'],
 		['stats.likes','stats.rts','stats.replies'],
@@ -1205,10 +1248,12 @@ Object.keys(archive.users).forEach(why=>{
 		['likes','rts','replies'],
 		['likes','replies'],
 		['likes','rts'],
+		['id','name','handle'],
 		['replyto','captime','capture'],
 		['text','media','op','username'],
 		['text','op','username','id','date'],
 		['text','op','username'],
+		['text','op','date','stats'],
 		['op','date','stats'],
 		['op','date','text'],
 		['op','date','captime'],
@@ -1227,13 +1272,15 @@ Object.keys(archive.users).forEach(why=>{
 		['captime','maybesens','media','format'],
 		['captime','maybesens','format'],
 		['captime','canreply','format'],
-		['captime','format'],
 		['captime','media','format'],
 		['captime','format'],
 		['captime','media'],
 		['op','date']
-	].forEach(c=>test=key_collapse(test,c));
-	writeFileSync(user_target+"_statuses.json",test);
+	].forEach(c=>{
+		test=key_collapse(test,c); // MEMORY HOG!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+		Bun.gc(true);
+	});
+	writeFileSync(user_target+"_statuses2.json",test);
 }
 
 // stupid thing is cutting off
